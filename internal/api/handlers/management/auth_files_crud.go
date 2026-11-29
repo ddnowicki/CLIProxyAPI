@@ -305,6 +305,11 @@ func (h *Handler) writeAuthFile(ctx context.Context, name string, data []byte) e
 	if err != nil {
 		return err
 	}
+	if auth != nil {
+		if errBlocked := coreauth.CheckGoogleAccountAllowed(auth.Provider); errBlocked != nil {
+			return fmt.Errorf("%w: %w", errInvalidAuthFile, errBlocked)
+		}
+	}
 	release := h.beginSIWCFileMutation(ctx, dst)
 	defer release()
 	if errWrite := h.writeAuthFileBytes(dst, data, auth); errWrite != nil {
@@ -337,7 +342,15 @@ func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte)
 	if errBuild != nil {
 		return errBuild
 	}
-	needCodexLock := h.shouldLockCodexAuthFileV8(dst, metadata, auths)
+	for _, auth := range auths {
+		if auth == nil {
+			continue
+		}
+		if errBlocked := coreauth.CheckGoogleAccountAllowed(auth.Provider); errBlocked != nil {
+			return fmt.Errorf("%w: %w", errInvalidAuthFile, errBlocked)
+		}
+	}
+	needCodexLock :=h.shouldLockCodexAuthFileV8(dst, metadata, auths)
 
 	release := h.beginSIWCFileMutation(ctx, dst)
 	defer release()

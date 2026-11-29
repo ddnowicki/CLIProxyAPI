@@ -177,6 +177,9 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 	if auth == nil {
 		return nil, nil
 	}
+	if errBlocked := CheckGoogleAccountAllowed(auth.Provider); errBlocked != nil {
+		return nil, fmt.Errorf("register auth: %w", errBlocked)
+	}
 	NormalizeCredentialMetadata(auth.Metadata)
 	if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 		return nil, fmt.Errorf("register auth: %w", errWeight)
@@ -373,6 +376,9 @@ func (m *Manager) updateInternal(ctx context.Context, base, auth *Auth, mode upd
 func (m *Manager) updateInternalWithStatus(ctx context.Context, base, auth *Auth, mode updateAuthMode, strictPrepareVersion bool) (*Auth, bool, bool, error) {
 	if auth == nil || auth.ID == "" {
 		return nil, false, false, nil
+	}
+	if errBlocked := CheckGoogleAccountAllowed(auth.Provider); errBlocked != nil {
+		return nil, false, false, fmt.Errorf("update auth: %w", errBlocked)
 	}
 	releaseMutation, errMutation := m.lockAuthMutationContext(ctx, auth.ID)
 	if errMutation != nil {
@@ -1005,6 +1011,10 @@ func (m *Manager) Load(ctx context.Context) error {
 	}
 	for _, auth := range items {
 		if auth == nil || auth.ID == "" {
+			continue
+		}
+		if errBlocked := CheckGoogleAccountAllowed(auth.Provider); errBlocked != nil {
+			log.Warnf("load auths: skipping %s: %v", auth.ID, errBlocked)
 			continue
 		}
 		NormalizeCredentialMetadata(auth.Metadata)

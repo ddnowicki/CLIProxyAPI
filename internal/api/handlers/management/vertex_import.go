@@ -16,6 +16,10 @@ import (
 
 // ImportVertexCredential handles uploading a Vertex service account JSON and saving it as an auth record.
 func (h *Handler) ImportVertexCredential(c *gin.Context) {
+	if errBlocked := coreauth.CheckGoogleAccountAllowed("vertex"); errBlocked != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": errBlocked.Error()})
+		return
+	}
 	if h == nil || h.cfg == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "config unavailable"})
 		return

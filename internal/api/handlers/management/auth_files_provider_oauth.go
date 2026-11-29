@@ -728,6 +728,10 @@ func authGrantFingerprint(auth *coreauth.Auth) string {
 }
 
 func (h *Handler) RequestAntigravityToken(c *gin.Context) {
+	if errBlocked := coreauth.CheckGoogleAccountAllowed("antigravity"); errBlocked != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": errBlocked.Error()})
+		return
+	}
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 
