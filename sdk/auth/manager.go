@@ -52,6 +52,9 @@ func (m *Manager) SetStore(store coreauth.Store) {
 
 // Login executes the provider login flow and persists the resulting auth record.
 func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config, opts *LoginOptions) (*coreauth.Auth, string, error) {
+	if errBlocked := coreauth.CheckGoogleAccountAllowed(provider); errBlocked != nil {
+		return nil, "", fmt.Errorf("cliproxy auth: %w", errBlocked)
+	}
 	auth, ok := m.authenticators[provider]
 	if !ok {
 		return nil, "", fmt.Errorf("cliproxy auth: authenticator %s not registered", provider)
