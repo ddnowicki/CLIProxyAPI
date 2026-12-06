@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -11,12 +12,13 @@ import (
 )
 
 const (
-	weeklyBurnMaxSignalAge      = 12 * time.Hour
-	weeklyBurnMinHoursToReset   = 0.5
-	weeklyBurnMaxHoursToReset   = 168.0
-	weeklyBurnDefaultWindowHrs  = 168.0
-	weeklyBurnNearLimit5hRatio  = 0.85
-	weeklyBurnMinRemainingRatio = 0.01
+	weeklyBurnMaxSignalAge       = 12 * time.Hour
+	weeklyBurnMinHoursToReset    = 0.5
+	weeklyBurnMaxHoursToReset    = 168.0
+	weeklyBurnDefaultWindowHrs   = 168.0
+	weeklyBurnNearLimit5hRatio   = 0.85
+	weeklyBurnMinRemainingRatio  = 0.01
+	weeklyBurnMinWeeklyWindowMin = 6 * 24 * 60
 )
 
 // WeeklyBurnSelector selects the available credential with the highest weekly
@@ -53,9 +55,9 @@ func (s *WeeklyBurnSelector) Pick(ctx context.Context, provider, model string, o
 	}
 
 	best := available[0]
-	bestScore := scoreAuthForWeeklyBurn(best, model, now)
+	bestScore := scoreAuthForWeeklyBurn(best, now)
 	for _, candidate := range available[1:] {
-		candidateScore := scoreAuthForWeeklyBurn(candidate, model, now)
+		candidateScore := scoreAuthForWeeklyBurn(candidate, now)
 		if weeklyBurnScoreBetter(candidateScore, bestScore) {
 			best = candidate
 			bestScore = candidateScore
@@ -78,11 +80,11 @@ func weeklyBurnScoreBetter(a, b weeklyBurnScore) bool {
 	return false
 }
 
-func scoreAuthForWeeklyBurn(auth *Auth, model string, now time.Time) weeklyBurnScore {
+func scoreAuthForWeeklyBurn(auth *Auth, now time.Time) weeklyBurnScore {
 	if auth == nil {
 		return weeklyBurnScore{tier: 2}
 	}
-	quota := bestQuotaSnapshotForWeeklyBurn(auth, model)
+	quota := auth.Quota
 	if len(quota.Signals) == 0 {
 		return weeklyBurnScore{
 			tier:            0,
@@ -105,32 +107,15 @@ func scoreAuthForWeeklyBurn(auth *Auth, model string, now time.Time) weeklyBurnS
 		if _, ok := quotaSignal(quota.Signals, "X-Codex-Secondary-Used-Percent"); ok {
 			return scoreCodexWeeklyBurn(quota, now)
 		}
+		if _, ok := quotaSignal(quota.Signals, "X-Codex-Primary-Used-Percent"); ok {
+			return scoreCodexWeeklyBurn(quota, now)
+		}
 		return weeklyBurnScore{
 			tier:            0,
 			burnRate:        1.0 / weeklyBurnDefaultWindowHrs,
 			remainingWeekly: 1.0,
 		}
 	}
-}
-
-func bestQuotaSnapshotForWeeklyBurn(auth *Auth, model string) QuotaState {
-	best := auth.Quota
-	if model == "" || len(auth.ModelStates) == 0 {
-		return best
-	}
-	modelKey := canonicalModelLookupKey(model)
-	for stateModel, state := range auth.ModelStates {
-		if state == nil || modelStateLookupKey(auth, stateModel) != modelKey {
-			continue
-		}
-		if len(state.Quota.Signals) == 0 {
-			continue
-		}
-		if len(best.Signals) == 0 || state.Quota.ObservedAt.After(best.ObservedAt) {
-			best = state.Quota
-		}
-	}
-	return best
 }
 
 func scoreClaudeWeeklyBurn(quota QuotaState, now time.Time) weeklyBurnScore {
@@ -180,31 +165,55 @@ func scoreClaudeWeeklyBurn(quota QuotaState, now time.Time) weeklyBurnScore {
 	}
 }
 
+type codexQuotaWindow struct {
+	usedPct  float64
+	hasUsed  bool
+	reset    time.Time
+	hasReset bool
+	isWeekly bool
+}
+
+func readCodexQuotaWindow(quota QuotaState, name string, weeklyByDefault bool) codexQuotaWindow {
+	prefix := "X-Codex-" + name + "-"
+	w := codexQuotaWindow{isWeekly: weeklyByDefault}
+	w.usedPct, w.hasUsed = parseSignalFloat(quota.Signals, prefix+"Used-Percent")
+	w.reset, w.hasReset = parseCodexResetTime(quota.Signals, prefix+"Reset-At", prefix+"Reset-After-Seconds", quota.ObservedAt)
+	if minutes, ok := parseSignalFloat(quota.Signals, prefix+"Window-Minutes"); ok && minutes > 0 {
+		w.isWeekly = minutes >= weeklyBurnMinWeeklyWindowMin
+	}
+	return w
+}
+
+// classifyCodexWindows maps the primary/secondary windows to weekly and short
+// windows by Window-Minutes, falling back to secondary=weekly, primary=short.
+func classifyCodexWindows(quota QuotaState) (weekly, short codexQuotaWindow) {
+	primary := readCodexQuotaWindow(quota, "Primary", false)
+	secondary := readCodexQuotaWindow(quota, "Secondary", true)
+	for _, w := range []codexQuotaWindow{secondary, primary} {
+		if w.hasUsed && w.isWeekly && !weekly.hasUsed {
+			weekly = w
+		}
+	}
+	for _, w := range []codexQuotaWindow{primary, secondary} {
+		if w.hasUsed && !w.isWeekly && !short.hasUsed {
+			short = w
+		}
+	}
+	return weekly, short
+}
+
 func scoreCodexWeeklyBurn(quota QuotaState, now time.Time) weeklyBurnScore {
-	usedSecondaryPct, hasSecondary := parseSignalFloat(quota.Signals, "X-Codex-Secondary-Used-Percent")
-	resetSecondary, hasResetSecondary := parseCodexResetTime(
-		quota.Signals,
-		"X-Codex-Secondary-Reset-At",
-		"X-Codex-Secondary-Reset-After-Seconds",
-		quota.ObservedAt,
-	)
-	usedPrimaryPct, hasPrimary := parseSignalFloat(quota.Signals, "X-Codex-Primary-Used-Percent")
-	resetPrimary, hasResetPrimary := parseCodexResetTime(
-		quota.Signals,
-		"X-Codex-Primary-Reset-At",
-		"X-Codex-Primary-Reset-After-Seconds",
-		quota.ObservedAt,
-	)
+	weekly, short := classifyCodexWindows(quota)
 	limitReached := strings.EqualFold(signalString(quota.Signals, "X-Codex-Limit-Reached"), "true")
 	allowed := signalString(quota.Signals, "X-Codex-Allowed")
 
 	stale := isQuotaObservationStale(quota.ObservedAt, now)
-	weeklyExpired := hasResetSecondary && !resetSecondary.After(now)
-	shortExpired := hasResetPrimary && !resetPrimary.After(now)
+	weeklyExpired := weekly.hasReset && !weekly.reset.After(now)
+	shortExpired := short.hasReset && !short.reset.After(now)
 
 	remainingWeekly := 1.0
-	if hasSecondary && !stale && !weeklyExpired {
-		remainingWeekly = clamp01(1.0 - usedSecondaryPct/100.0)
+	if weekly.hasUsed && !stale && !weeklyExpired {
+		remainingWeekly = clamp01(1.0 - weekly.usedPct/100.0)
 	}
 
 	tier := 0
@@ -214,14 +223,14 @@ func scoreCodexWeeklyBurn(quota QuotaState, now time.Time) weeklyBurnScore {
 	if tier == 0 && !stale && !shortExpired {
 		if limitReached || strings.EqualFold(allowed, "false") {
 			tier = 2
-		} else if hasPrimary && usedPrimaryPct/100.0 >= weeklyBurnNearLimit5hRatio {
+		} else if short.hasUsed && short.usedPct/100.0 >= weeklyBurnNearLimit5hRatio {
 			tier = 1
 		}
 	}
 
 	hoursToReset := weeklyBurnDefaultWindowHrs
-	if !stale && hasResetSecondary && resetSecondary.After(now) {
-		hoursToReset = clampHours(resetSecondary.Sub(now).Hours())
+	if !stale && weekly.hasReset && weekly.reset.After(now) {
+		hoursToReset = clampHours(weekly.reset.Sub(now).Hours())
 	}
 
 	burnRate := remainingWeekly / hoursToReset
@@ -300,10 +309,14 @@ func parseSignalUnixTime(signals map[string]string, name string) (time.Time, boo
 	if !ok || raw == "" {
 		return time.Time{}, false
 	}
-	if sec, err := strconv.ParseInt(raw, 10, 64); err == nil && sec > 0 {
-		return time.Unix(sec, 0).UTC(), true
+	if sec, err := strconv.ParseFloat(raw, 64); err == nil && sec > 0 && !math.IsInf(sec, 0) {
+		whole, frac := math.Modf(sec)
+		return time.Unix(int64(whole), int64(frac*1e9)).UTC(), true
 	}
 	if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+		return parsed.UTC(), true
+	}
+	if parsed, err := http.ParseTime(raw); err == nil {
 		return parsed.UTC(), true
 	}
 	return time.Time{}, false

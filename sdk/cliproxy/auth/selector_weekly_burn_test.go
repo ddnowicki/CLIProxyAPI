@@ -149,69 +149,184 @@ func TestWeeklyBurnSelector_CodexSecondaryAndResetAfter(t *testing.T) {
 	}
 }
 
-func TestWeeklyBurnSelector_StaleAndMissingSignals(t *testing.T) {
-	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+func weeklyBurnClaudeAuth(id string, observedAt time.Time, signals map[string]string) *Auth {
+	return &Auth{ID: id, Provider: "claude", Status: StatusActive, Quota: QuotaState{ObservedAt: observedAt, Signals: signals}}
+}
+
+func weeklyBurnCodexAuth(id string, observedAt time.Time, signals map[string]string) *Auth {
+	return &Auth{ID: id, Provider: "codex", Status: StatusActive, Quota: QuotaState{ObservedAt: observedAt, Signals: signals}}
+}
+
+func weeklyBurnPick(t *testing.T, now time.Time, provider string, auths ...*Auth) string {
+	t.Helper()
 	sel := &WeeklyBurnSelector{nowFunc: func() time.Time { return now }}
-
-	// auth-stale has old snapshot whose reset already passed, so it is treated as
-	// fresh unknown (1.0 / 168h = 0.00595).
-	// auth-busy has 50% remaining and 120h to reset (0.50 / 120h = 0.00417).
-	// Stale/reset account should win over busy distant-reset account, but lose to
-	// an account with urgent upcoming reset (0.70 / 12h = 0.0583).
-	authStale := &Auth{
-		ID:       "auth-stale",
-		Provider: "claude",
-		Status:   StatusActive,
-		Quota: QuotaState{
-			ObservedAt: now.Add(-20 * time.Hour),
-			Signals: map[string]string{
-				"Anthropic-Ratelimit-Unified-7d-Utilization": "0.98",
-				"Anthropic-Ratelimit-Unified-7d-Reset":       strconv.FormatInt(now.Add(-2*time.Hour).Unix(), 10),
-				"Anthropic-Ratelimit-Unified-7d-Status":      "rejected",
-			},
-		},
-	}
-	authBusy := &Auth{
-		ID:       "auth-busy",
-		Provider: "claude",
-		Status:   StatusActive,
-		Quota: QuotaState{
-			ObservedAt: now.Add(-5 * time.Minute),
-			Signals: map[string]string{
-				"Anthropic-Ratelimit-Unified-7d-Utilization": "0.50",
-				"Anthropic-Ratelimit-Unified-7d-Reset":       strconv.FormatInt(now.Add(120*time.Hour).Unix(), 10),
-				"Anthropic-Ratelimit-Unified-7d-Status":      "allowed",
-			},
-		},
-	}
-
-	got, err := sel.Pick(context.Background(), "claude", "claude-sonnet-4-5", cliproxyexecutor.Options{}, []*Auth{authBusy, authStale})
+	got, err := sel.Pick(context.Background(), provider, "model", cliproxyexecutor.Options{}, auths)
 	if err != nil {
 		t.Fatalf("Pick() error = %v", err)
 	}
-	if got.ID != "auth-stale" {
-		t.Fatalf("Pick() = %q, want auth-stale", got.ID)
+	return got.ID
+}
+
+func unixIn(now time.Time, d time.Duration) string {
+	return strconv.FormatInt(now.Add(d).Unix(), 10)
+}
+
+func TestWeeklyBurnSelector_StaleObservationIsUnknown(t *testing.T) {
+	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	stale := weeklyBurnClaudeAuth("auth-stale", now.Add(-20*time.Hour), map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.98",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       unixIn(now, 100*time.Hour),
+		"Anthropic-Ratelimit-Unified-7d-Status":      "rejected",
+	})
+	busy := weeklyBurnClaudeAuth("auth-busy", now.Add(-5*time.Minute), map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.50",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       unixIn(now, 120*time.Hour),
+	})
+	if got := weeklyBurnPick(t, now, "claude", busy, stale); got != "auth-stale" {
+		t.Fatalf("Pick() = %q, want auth-stale (1.0/168h beats 0.5/120h)", got)
+	}
+}
+
+func TestWeeklyBurnSelector_PassedWeeklyResetIsUnknown(t *testing.T) {
+	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	reset := weeklyBurnClaudeAuth("auth-reset", now.Add(-time.Hour), map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.98",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       unixIn(now, -30*time.Minute),
+		"Anthropic-Ratelimit-Unified-7d-Status":      "rejected",
+	})
+	busy := weeklyBurnClaudeAuth("auth-busy", now.Add(-5*time.Minute), map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.50",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       unixIn(now, 120*time.Hour),
+	})
+	urgent := weeklyBurnClaudeAuth("auth-urgent", now.Add(-5*time.Minute), map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.30",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       unixIn(now, 12*time.Hour),
+	})
+	if got := weeklyBurnPick(t, now, "claude", busy, reset); got != "auth-reset" {
+		t.Fatalf("Pick() = %q, want auth-reset", got)
+	}
+	if got := weeklyBurnPick(t, now, "claude", reset, busy, urgent); got != "auth-urgent" {
+		t.Fatalf("Pick() = %q, want auth-urgent", got)
+	}
+}
+
+func TestWeeklyBurnSelector_TieKeepsFirstCandidate(t *testing.T) {
+	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	a := weeklyBurnClaudeAuth("auth-a", time.Time{}, nil)
+	b := weeklyBurnClaudeAuth("auth-b", time.Time{}, nil)
+	if got := weeklyBurnPick(t, now, "claude", a, b); got != "auth-a" {
+		t.Fatalf("Pick() = %q, want auth-a", got)
+	}
+}
+
+func TestWeeklyBurnSelector_ExhaustedAccountsGoLast(t *testing.T) {
+	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	distant := weeklyBurnClaudeAuth("claude-distant", now.Add(-time.Minute), map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.90",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       unixIn(now, 160*time.Hour),
+	})
+	rejected := weeklyBurnClaudeAuth("claude-rejected", now.Add(-time.Minute), map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.40",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       unixIn(now, 2*time.Hour),
+		"Anthropic-Ratelimit-Unified-7d-Status":      "rejected",
+	})
+	if got := weeklyBurnPick(t, now, "claude", rejected, distant); got != "claude-distant" {
+		t.Fatalf("Pick() = %q, want claude-distant", got)
 	}
 
-	authUrgent := &Auth{
-		ID:       "auth-urgent",
-		Provider: "claude",
-		Status:   StatusActive,
-		Quota: QuotaState{
-			ObservedAt: now.Add(-5 * time.Minute),
-			Signals: map[string]string{
-				"Anthropic-Ratelimit-Unified-7d-Utilization": "0.30",
-				"Anthropic-Ratelimit-Unified-7d-Reset":       strconv.FormatInt(now.Add(12*time.Hour).Unix(), 10),
-				"Anthropic-Ratelimit-Unified-7d-Status":      "allowed",
-			},
-		},
+	codexHealthy := weeklyBurnCodexAuth("codex-healthy", now.Add(-time.Minute), map[string]string{
+		"X-Codex-Secondary-Used-Percent": "90",
+		"X-Codex-Secondary-Reset-At":     unixIn(now, 160*time.Hour),
+	})
+	for name, signals := range map[string]map[string]string{
+		"limit-reached": {"X-Codex-Secondary-Used-Percent": "10", "X-Codex-Secondary-Reset-At": unixIn(now, 2*time.Hour), "X-Codex-Limit-Reached": "true"},
+		"not-allowed":   {"X-Codex-Secondary-Used-Percent": "10", "X-Codex-Secondary-Reset-At": unixIn(now, 2*time.Hour), "X-Codex-Allowed": "false"},
+	} {
+		blocked := weeklyBurnCodexAuth("codex-"+name, now.Add(-time.Minute), signals)
+		if got := weeklyBurnPick(t, now, "codex", blocked, codexHealthy); got != "codex-healthy" {
+			t.Fatalf("%s: Pick() = %q, want codex-healthy", name, got)
+		}
 	}
-	got, err = sel.Pick(context.Background(), "claude", "claude-sonnet-4-5", cliproxyexecutor.Options{}, []*Auth{authStale, authBusy, authUrgent})
-	if err != nil {
-		t.Fatalf("Pick() error = %v", err)
+}
+
+func TestWeeklyBurnSelector_CodexShortWindowGuardrail(t *testing.T) {
+	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	urgent := weeklyBurnCodexAuth("codex-urgent", now.Add(-time.Minute), map[string]string{
+		"X-Codex-Primary-Used-Percent":     "90",
+		"X-Codex-Primary-Window-Minutes":   "300",
+		"X-Codex-Primary-Reset-At":         unixIn(now, time.Hour),
+		"X-Codex-Secondary-Used-Percent":   "10",
+		"X-Codex-Secondary-Window-Minutes": "10080",
+		"X-Codex-Secondary-Reset-At":       unixIn(now, 10*time.Hour),
+	})
+	healthy := weeklyBurnCodexAuth("codex-healthy", now.Add(-time.Minute), map[string]string{
+		"X-Codex-Primary-Used-Percent":     "20",
+		"X-Codex-Primary-Window-Minutes":   "300",
+		"X-Codex-Secondary-Used-Percent":   "50",
+		"X-Codex-Secondary-Window-Minutes": "10080",
+		"X-Codex-Secondary-Reset-At":       unixIn(now, 150*time.Hour),
+	})
+	if got := weeklyBurnPick(t, now, "codex", urgent, healthy); got != "codex-healthy" {
+		t.Fatalf("Pick() = %q, want codex-healthy", got)
 	}
-	if got.ID != "auth-urgent" {
-		t.Fatalf("Pick() = %q, want auth-urgent", got.ID)
+}
+
+func TestWeeklyBurnSelector_CodexWeeklyOnlyPrimaryWindow(t *testing.T) {
+	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	nearlySpent := weeklyBurnCodexAuth("codex-a", now.Add(-time.Minute), map[string]string{
+		"X-Codex-Primary-Used-Percent":   "95",
+		"X-Codex-Primary-Window-Minutes": "10080",
+		"X-Codex-Primary-Reset-At":       unixIn(now, 100*time.Hour),
+	})
+	fresh := weeklyBurnCodexAuth("codex-b", now.Add(-time.Minute), map[string]string{
+		"X-Codex-Primary-Used-Percent":   "40",
+		"X-Codex-Primary-Window-Minutes": "10080",
+		"X-Codex-Primary-Reset-At":       unixIn(now, 100*time.Hour),
+	})
+	score := scoreAuthForWeeklyBurn(nearlySpent, now)
+	if score.tier != 0 || score.remainingWeekly > 0.051 {
+		t.Fatalf("score = %+v, want tier 0 with 5%% weekly remaining", score)
+	}
+	if got := weeklyBurnPick(t, now, "codex", nearlySpent, fresh); got != "codex-b" {
+		t.Fatalf("Pick() = %q, want codex-b", got)
+	}
+}
+
+func TestWeeklyBurnSelector_FloatResetTimestamp(t *testing.T) {
+	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	auth := weeklyBurnCodexAuth("codex-a", now.Add(-time.Minute), map[string]string{
+		"X-Codex-Secondary-Used-Percent": "50",
+		"X-Codex-Secondary-Reset-At":     strconv.FormatInt(now.Add(10*time.Hour).Unix(), 10) + ".0",
+	})
+	score := scoreAuthForWeeklyBurn(auth, now)
+	if want := 0.5 / 10; score.burnRate < want-1e-9 || score.burnRate > want+1e-9 {
+		t.Fatalf("burnRate = %v, want %v", score.burnRate, want)
+	}
+}
+
+func TestManagerWeeklyBurnSelectorBypassesSchedulerFastPath(t *testing.T) {
+	now := time.Now()
+	manager := NewManager(nil, &WeeklyBurnSelector{}, nil)
+	manager.executors["claude"] = schedulerTestExecutor{}
+	manager.auths["auth-a"] = weeklyBurnClaudeAuth("auth-a", now.Add(-time.Minute), map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.10",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       unixIn(now, 150*time.Hour),
+	})
+	manager.auths["auth-b"] = weeklyBurnClaudeAuth("auth-b", now.Add(-time.Minute), map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.30",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       unixIn(now, 10*time.Hour),
+	})
+	if manager.useSchedulerFastPath() {
+		t.Fatal("useSchedulerFastPath() = true, want false for weekly-burn")
+	}
+	for i := 0; i < 4; i++ {
+		got, _, err := manager.pickNext(context.Background(), "claude", "", cliproxyexecutor.Options{}, map[string]struct{}{})
+		if err != nil {
+			t.Fatalf("pickNext() #%d error = %v", i, err)
+		}
+		if got == nil || got.ID != "auth-b" {
+			t.Fatalf("pickNext() #%d = %v, want auth-b every time", i, got)
+		}
 	}
 }
 

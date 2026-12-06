@@ -79,7 +79,7 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		state.strategy = "weighted-round-robin"
 	case "fill-first", "fillfirst", "ff":
 		state.strategy = "fill-first"
-	case "weekly-burn", "weeklyburn", "wb", "soonest-reset":
+	case "weekly-burn", "weeklyburn", "wb":
 		state.strategy = "weekly-burn"
 	}
 	state.sessionAffinity = cfg.Routing.SessionAffinity

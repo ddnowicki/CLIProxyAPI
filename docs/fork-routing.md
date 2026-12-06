@@ -79,12 +79,18 @@ Equal weights improve request distribution; they do not guarantee equal 5-hour
 or weekly percentages. Static unequal weights express an operator's chosen
 ratio, not a live measurement of remaining quota or time until reset.
 
-## Quota-aware routing is separate work
+## Quota-aware routing
 
-The supported built-in strategies remain `round-robin`, `weighted-round-robin`,
-and `fill-first`. `sdk/cliproxy/auth/quota_signals.go` records passive response
-header observations, explicitly without changing cooldown or scheduling state.
-Those observations are not inputs to the built-in weighted selector.
+The built-in strategies are `round-robin`, `weighted-round-robin`, `fill-first`
+and the fork-only `weekly-burn` (aliases `weeklyburn`, `wb`).
+`sdk/cliproxy/auth/quota_signals.go` records passive response header
+observations without changing cooldown or scheduling state. Only `weekly-burn`
+reads them: it ranks available credentials by remaining weekly allowance divided
+by hours until the weekly reset, puts credentials whose short window is at 85% or
+in warning behind healthy ones and exhausted ones last, and treats observations
+older than 12 hours or past their reset as unknown. Codex windows are classified
+by `Window-Minutes` (six days or more is weekly). It always runs through the
+selector, never the scheduler fast path, and is not a plugin `DelegateBuiltin`.
 
 Upstream [issue #5782](https://github.com/router-for-me/CLIProxyAPI/issues/5782)
 requests Codex selection based on remaining allowance. It was closed as not
