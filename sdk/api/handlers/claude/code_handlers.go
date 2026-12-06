@@ -594,9 +594,11 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithRetryAfter(msg *interfaces.Error
 		var cooldown interface{ IsModelCooldown() bool }
 		if errors.As(msg.Error, &cooldown) && cooldown != nil && cooldown.IsModelCooldown() {
 			if seconds, errParse := strconv.ParseInt(retryAfter, 10, 64); errParse == nil && seconds > 0 {
-				// Keep integer seconds for Claude Code clients whose recovery parser
-				// recognizes the original fork's reset-after syntax.
-				message += " (reset after " + retryAfter + "s)"
+				delay := retryAfter + "s"
+				if seconds <= (1<<63-1)/int64(time.Second) {
+					delay = (time.Duration(seconds) * time.Second).String()
+				}
+				message += " (retry after " + delay + ")"
 			}
 		}
 	}
