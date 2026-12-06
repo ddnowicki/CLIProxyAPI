@@ -3558,9 +3558,38 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		if isOther {
 			snap.otherCandidates++
 		}
-		checkModel := m.selectionModelForAuth(candidate, model)
-		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
-		if !blocked {
+		// Evaluate every alias alternative without advancing execution rotation.
+		// A healthy sibling model makes the pool available even if another
+		// alternative is cooling down.
+		models, pooled, _, _ := m.executionModelCandidatesWithAliasRotation(candidate, model, false)
+		if len(models) == 0 {
+			models = []string{""}
+		}
+		candidateUnblocked := false
+		for _, upstreamModel := range models {
+			checkModel := m.selectionModelForAuth(candidate, model)
+			if upstreamModel != "" {
+				checkModel = m.stateModelForExecution(candidate, model, upstreamModel, pooled)
+			}
+			blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
+			if !blocked {
+				candidateUnblocked = true
+				break
+			}
+			if reason == blockReasonCooldown {
+				snap.hasQuotaCooldown = true
+			}
+			// Count every timed auto-recovery toward the pool's earliest reset,
+			// including transient non-cooldown blocks (e.g. a short capacity 429
+			// or 502/503 transient_error cooldown), matching how selection computes
+			// the earliest availability.
+			if reason != blockReasonDisabled && !next.IsZero() && next.After(now) {
+				if snap.earliest.IsZero() || next.Before(snap.earliest) {
+					snap.earliest = next
+				}
+			}
+		}
+		if candidateUnblocked {
 			snap.hasUnblocked = true
 			if !hasExcluded {
 				return snap
@@ -3568,19 +3597,6 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 			if isOther {
 				snap.hasOtherUnblocked = true
 				return snap
-			}
-			continue
-		}
-		if reason == blockReasonCooldown {
-			snap.hasQuotaCooldown = true
-		}
-		// Count every timed auto-recovery toward the pool's earliest reset,
-		// including transient non-cooldown blocks (e.g. a short capacity 429
-		// or 502/503 transient_error cooldown), matching how selection computes
-		// the earliest availability.
-		if reason != blockReasonDisabled && !next.IsZero() && next.After(now) {
-			if snap.earliest.IsZero() || next.Before(snap.earliest) {
-				snap.earliest = next
 			}
 		}
 	}
@@ -3631,6 +3647,9 @@ func (m *Manager) annotatePoolCooldownTerminalErrorAt(ctx context.Context, provi
 
 func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, lastErr error, selectionCooldownDeadline time.Time, attempted map[string]struct{}, now time.Time) error {
 	if m == nil || lastErr == nil {
+		return lastErr
+	}
+	if isRequestScopedError(lastErr) || (ctx != nil && ctx.Err() != nil) {
 		return lastErr
 	}
 	switch statusCodeFromError(lastErr) {

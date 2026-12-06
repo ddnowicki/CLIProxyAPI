@@ -164,8 +164,8 @@ func TestClaudeLastCredential429AppendsPoolResetTime(t *testing.T) {
 			if gotType := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.type").String(); gotType != "rate_limit_error" {
 				t.Fatalf("error.type = %q, want rate_limit_error", gotType)
 			}
-			wantDelay := (time.Duration(seconds) * time.Second).String()
-			wantMessage := "This request would exceed your account's monthly spend limit. Please try again later. (retry after " + wantDelay + ")"
+			wantDelay := strconv.FormatInt(seconds, 10) + "s"
+			wantMessage := "This request would exceed your account's monthly spend limit. Please try again later. (reset after " + wantDelay + ")"
 			if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
 				t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
 			}
@@ -223,8 +223,8 @@ func TestClaudeLastCredential429PreservesUpstreamResetText(t *testing.T) {
 	if errParse != nil || seconds <= 0 {
 		t.Fatalf("Retry-After = %q, want positive integer seconds", rec.Header().Get("Retry-After"))
 	}
-	wantDelay := (time.Duration(seconds) * time.Second).String()
-	wantMessage := "Rate limit reached. Quota will reset after 2h. (retry after " + wantDelay + ")"
+	wantDelay := strconv.FormatInt(seconds, 10) + "s"
+	wantMessage := "Rate limit reached. Quota will reset after 2h. (reset after " + wantDelay + ")"
 	if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
 		t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
 	}
