@@ -63,7 +63,7 @@ func TestCopilotClaudeResponsesPrivateHistory(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					var acc helps.ClaudeContentStream
+					acc := newKimiThinkingReplayStreamAccumulator()
 					for ch := range res.Chunks {
 						if ch.Err != nil {
 							t.Fatal(ch.Err)
@@ -71,9 +71,9 @@ func TestCopilotClaudeResponsesPrivateHistory(t *testing.T) {
 						if bytes.Contains(ch.Payload, []byte("PRIVATE-")) {
 							t.Fatal("upstream private reasoning leaked to Messages SSE")
 						}
-						acc.ObserveSSE(ch.Payload)
+						acc.observe(ch.Payload)
 					}
-					b, ok := acc.Content()
+					b, ok := acc.content()
 					if !ok {
 						t.Fatal("incomplete client stream")
 					}

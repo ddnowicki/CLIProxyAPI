@@ -250,7 +250,7 @@ func ValidateGeminiThoughtSignatures(inputRawJSON []byte, opts ...GeminiThoughtS
 		partResults := parts.Array()
 		for j := 0; j < len(partResults); j++ {
 			part := partResults[j]
-			hasFunctionCall := geminiPartHasFunctionCall(part)
+			hasFunctionCall := part.Get("functionCall").Exists()
 			isFirstFunctionCall := isModelTurn && hasFunctionCall && !firstFunctionCallSeen
 			if isModelTurn && (hasFunctionCall || !part.Get("thought").Bool()) {
 				firstFunctionCallSeen = hasFunctionCall
@@ -262,7 +262,7 @@ func ValidateGeminiThoughtSignatures(inputRawJSON []byte, opts ...GeminiThoughtS
 
 			partPath := fmt.Sprintf("%s[%d].parts[%d]", contentsPath, i, j)
 			rawSignature = strings.TrimSpace(rawSignature)
-			if geminiPartHasFunctionResponse(part) && hasSignature {
+			if part.Get("functionResponse").Exists() && hasSignature {
 				return fmt.Errorf("%s: functionResponse must not carry thoughtSignature", partPath)
 			}
 			if rawSignature == "" {
@@ -322,7 +322,7 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 		parts.ForEach(func(partIndex, part ojson.Result) bool {
 			j := int(partIndex.Int())
 			partPath := fmt.Sprintf("%s[%d].parts[%d]", contentsPath, i, j)
-			if call := geminiPartFunctionCall(part); call.IsObject() {
+			if call := part.Get("functionCall"); call.Exists() {
 				if call.Get("name").String() == "" {
 					validationErr = fmt.Errorf("%s: missing functionCall.name", partPath)
 					return false
@@ -333,7 +333,7 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 					path: partPath,
 				})
 			}
-			if response := geminiPartFunctionResponse(part); response.IsObject() {
+			if response := part.Get("functionResponse"); response.Exists() {
 				responses = append(responses, geminiFunctionResponseRef{
 					part: part,
 					path: partPath,
@@ -393,52 +393,18 @@ func ValidateGeminiFunctionCallPairing(inputRawJSON []byte) error {
 			return false
 		}
 
-		if errResponses := validateGeminiFunctionResponses(pending, responses); errResponses != nil {
-			validationErr = errResponses
-			return false
-		}
-
-		pending = nil
-		return true
-	})
-	return validationErr
-}
-
-func geminiResponsesMatchPositionally(pending []geminiFunctionCallRef, responses []geminiFunctionResponseRef) bool {
-	for i, responseRef := range responses {
-		response := geminiPartFunctionResponse(responseRef.part)
-		call := pending[i]
-		responseID := response.Get("id").String()
-		responseName := response.Get("name").String()
-		if responseID == "" || responseID != call.id || responseName == "" || (call.name != "" && responseName != call.name) {
-			return false
-		}
-	}
-	return true
-}
-
-func validateGeminiFunctionResponses(pending []geminiFunctionCallRef, responses []geminiFunctionResponseRef) error {
-	allCallsHaveID := true
-	for _, call := range pending {
-		if call.id == "" {
-			allCallsHaveID = false
-			break
-		}
-	}
-
-	if len(pending) <= 1 || !allCallsHaveID {
 		for responseIndex, responseRef := range responses {
 			partPath := responseRef.path
-			response := geminiPartFunctionResponse(responseRef.part)
+			response := responseRef.part.Get("functionResponse")
 			call := pending[responseIndex]
 			responseID := response.Get("id").String()
 			responseName := response.Get("name").String()
 
 			switch {
 			case call.id != "" && responseID == "":
-				return fmt.Errorf("%s: missing functionResponse.id for %s", partPath, call.path)
+				validationErr = fmt.Errorf("%s: missing functionResponse.id for %s", partPath, call.path)
 			case call.id != "" && responseID != call.id:
-				return fmt.Errorf(
+				validationErr = fmt.Errorf(
 					"%s: functionResponse.id %q does not match functionCall.id %q at %s",
 					partPath,
 					responseID,
@@ -446,9 +412,9 @@ func validateGeminiFunctionResponses(pending []geminiFunctionCallRef, responses 
 					call.path,
 				)
 			case responseName == "":
-				return fmt.Errorf("%s: missing functionResponse.name", partPath)
+				validationErr = fmt.Errorf("%s: missing functionResponse.name", partPath)
 			case call.name != "" && responseName != call.name:
-				return fmt.Errorf(
+				validationErr = fmt.Errorf(
 					"%s: functionResponse.name %q does not match functionCall.name %q at %s",
 					partPath,
 					responseName,
@@ -456,82 +422,15 @@ func validateGeminiFunctionResponses(pending []geminiFunctionCallRef, responses 
 					call.path,
 				)
 			}
-		}
-		return nil
-	}
-
-	if geminiResponsesMatchPositionally(pending, responses) {
-		return nil
-	}
-
-	used := make([]bool, len(pending))
-	for responseIndex, responseRef := range responses {
-		partPath := responseRef.path
-		response := geminiPartFunctionResponse(responseRef.part)
-		responseID := response.Get("id").String()
-		responseName := response.Get("name").String()
-
-		fallbackCall := pending[responseIndex]
-		if used[responseIndex] {
-			for idx := range pending {
-				if !used[idx] {
-					fallbackCall = pending[idx]
-					break
-				}
+			if validationErr != nil {
+				return false
 			}
 		}
 
-		if responseID == "" {
-			return fmt.Errorf("%s: missing functionResponse.id for %s", partPath, fallbackCall.path)
-		}
-
-		matchedIndex := -1
-		if !used[responseIndex] && pending[responseIndex].id == responseID &&
-			(pending[responseIndex].name == "" || responseName == "" || pending[responseIndex].name == responseName) {
-			matchedIndex = responseIndex
-		}
-		if matchedIndex < 0 {
-			for idx, call := range pending {
-				if !used[idx] && call.id == responseID && (call.name == "" || call.name == responseName) {
-					matchedIndex = idx
-					break
-				}
-			}
-		}
-		if matchedIndex < 0 {
-			for idx, call := range pending {
-				if !used[idx] && call.id == responseID {
-					matchedIndex = idx
-					break
-				}
-			}
-		}
-		if matchedIndex < 0 {
-			return fmt.Errorf(
-				"%s: functionResponse.id %q does not match functionCall.id %q at %s",
-				partPath,
-				responseID,
-				fallbackCall.id,
-				fallbackCall.path,
-			)
-		}
-
-		used[matchedIndex] = true
-		call := pending[matchedIndex]
-		switch {
-		case responseName == "":
-			return fmt.Errorf("%s: missing functionResponse.name", partPath)
-		case call.name != "" && responseName != call.name:
-			return fmt.Errorf(
-				"%s: functionResponse.name %q does not match functionCall.name %q at %s",
-				partPath,
-				responseName,
-				call.name,
-				call.path,
-			)
-		}
-	}
-	return nil
+		pending = nil
+		return true
+	})
+	return validationErr
 }
 
 func decodeGeminiThoughtSignature(sig string) ([]byte, error) {
@@ -766,32 +665,9 @@ func isASCIIUUIDBytes(decoded []byte) bool {
 	return true
 }
 
-func geminiPartFunctionCall(part ojson.Result) ojson.Result {
-	if call := part.Get("functionCall"); call.IsObject() {
-		return call
-	}
-	if call := part.Get("function_call"); call.IsObject() {
-		return call
-	}
-	return ojson.Result{}
-}
-
-func geminiPartFunctionResponse(part ojson.Result) ojson.Result {
-	if response := part.Get("functionResponse"); response.IsObject() {
-		return response
-	}
-	if response := part.Get("function_response"); response.IsObject() {
-		return response
-	}
-	return ojson.Result{}
-}
-
 func geminiContents(inputRawJSON []byte) (ojson.Result, string) {
-	if contents := util.GetGJSONBytesNoCopy(inputRawJSON, "contents"); contents.IsArray() {
+	if contents := util.GetGJSONBytesNoCopy(inputRawJSON, "contents"); contents.Exists() {
 		return contents, "contents"
 	}
-	if contents := util.GetGJSONBytesNoCopy(inputRawJSON, "request.contents"); contents.IsArray() {
-		return contents, "request.contents"
-	}
-	return ojson.Result{}, ""
+	return util.GetGJSONBytesNoCopy(inputRawJSON, "request.contents"), "request.contents"
 }

@@ -154,7 +154,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 					}
 				}
 			}
-			perAccountModelAliases := ExtractOAuthModelAliasesFromMetadata(metadata)
+			perAccountModelAliases := extractOAuthModelAliasesFromMetadata(metadata)
 			disabled, _ := metadata["disabled"].(bool)
 			for index, auth := range auths {
 				if auth == nil {
@@ -226,12 +226,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 						setter.SetMetadata(auth.Metadata)
 					}
 				}
-				if pluginAliases := coreauth.OAuthModelAliasesFromAttributes(auth.Attributes); len(pluginAliases) > 0 {
-					coreauth.SetPluginOAuthModelAliasesAttribute(auth, pluginAliases)
-				}
-				if len(perAccountModelAliases) > 0 {
-					coreauth.SetOAuthModelAliasesAttribute(auth, perAccountModelAliases)
-				}
+				coreauth.SetOAuthModelAliasesAttribute(auth, perAccountModelAliases)
 				applyVertexOpenAPISettingsAttribute(auth, metadata)
 				ApplyAuthExcludedModelsMeta(auth, perAccountExcluded, "oauth")
 				coreauth.ApplyCustomHeadersFromMetadata(auth)
@@ -271,7 +266,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		status = coreauth.StatusDisabled
 	}
 
-	perAccountModelAliases := ExtractOAuthModelAliasesFromMetadata(metadata)
+	perAccountModelAliases := extractOAuthModelAliasesFromMetadata(metadata)
 
 	a := &coreauth.Auth{
 		ID:       id,
@@ -429,10 +424,10 @@ func compactPluginAuths(auths []*coreauth.Auth) []*coreauth.Auth {
 	return out
 }
 
-// ExtractOAuthModelAliasesFromMetadata reads per-account model aliases from OAuth JSON metadata.
+// extractOAuthModelAliasesFromMetadata reads per-account model aliases from OAuth JSON metadata.
 // "model_aliases" is canonical; "model-aliases" remains a legacy alias.
 // Entries under "models" that specify both "name" and "alias" are also accepted.
-func ExtractOAuthModelAliasesFromMetadata(metadata map[string]any) []config.OAuthModelAlias {
+func extractOAuthModelAliasesFromMetadata(metadata map[string]any) []config.OAuthModelAlias {
 	if metadata == nil {
 		return nil
 	}

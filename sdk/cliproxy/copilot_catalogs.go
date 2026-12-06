@@ -58,11 +58,10 @@ type copilotCatalogState struct {
 }
 
 type copilotCatalogJob struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	auth      *coreauth.Auth
-	identity  copilotCatalogIdentity
-	retryMeta bool
+	ctx      context.Context
+	cancel   context.CancelFunc
+	auth     *coreauth.Auth
+	identity copilotCatalogIdentity
 }
 
 func (s *Service) startCopilotCatalogRefresh(ctx context.Context) *copilotCatalogRefresher {
@@ -167,7 +166,6 @@ func (r *copilotCatalogRefresher) finish(job *copilotCatalogJob, now time.Time) 
 	delete(r.inFlight, job.auth.ID)
 	if state := r.states[job.auth.ID]; state != nil && state.identity == job.identity {
 		state.retryAt = now.Add(copilotCatalogRetryDelay)
-		state.refresh = state.refresh || job.retryMeta
 	}
 }
 
@@ -264,17 +262,6 @@ func (r *copilotCatalogRefresher) fetch(job *copilotCatalogJob) error {
 		// Record an authoritative denial even if this was the very first request.
 		// A zero timestamp makes discovery retry independently of the normal refresh age.
 		catalog = copilot.UnavailableCatalog
-	} else {
-		meta, errMeta := copilot.FetchAutoMetadata(ctx, client, job.identity.base, job.identity.token, job.identity.grant)
-		switch {
-		case errMeta == nil:
-			catalog = catalog.WithAuto(meta)
-		case errors.As(errMeta, &status) && (status.Code == http.StatusUnauthorized || status.Code == http.StatusForbidden || status.Code == http.StatusNotFound):
-			// This credential has no Auto route. Its concrete models are still current.
-		default:
-			catalog = catalog.WithPreviousAuto(job.auth.ActiveCopilotCatalog(time.Now()))
-			job.retryMeta = true
-		}
 	}
 	_, _, errCommit := r.service.coreManager.Modify(coreauth.WithSkipPersist(job.ctx), job.auth.ID, job.identity.epoch, func(current *coreauth.Auth) error {
 		if current.Provider != copilot.Provider || current.Disabled || current.Status == coreauth.StatusDisabled || copilotCatalogIdentityFor(current) != job.identity || current.CopilotCatalog != job.auth.CopilotCatalog {

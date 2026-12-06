@@ -4,9 +4,11 @@ import "testing"
 
 func TestAntigravityCreditsHintDoesNotCrossRegistrationEpoch(t *testing.T) {
 	const authID = "antigravity-issue7795-hint-reuse.json"
-	antigravityCreditsHintByAuth.Delete(authID)
+	antigravityCreditsHintByAuth.Delete(newAntigravityCreditsHintCacheScope(authID, antigravityCreditsRegistrationScope(1)))
+	antigravityCreditsHintByAuth.Delete(newAntigravityCreditsHintCacheScope(authID, antigravityCreditsRegistrationScope(2)))
 	t.Cleanup(func() {
-		antigravityCreditsHintByAuth.Delete(authID)
+		antigravityCreditsHintByAuth.Delete(newAntigravityCreditsHintCacheScope(authID, antigravityCreditsRegistrationScope(1)))
+		antigravityCreditsHintByAuth.Delete(newAntigravityCreditsHintCacheScope(authID, antigravityCreditsRegistrationScope(2)))
 	})
 
 	SetAntigravityCreditsHint(authID, AntigravityCreditsHint{Known: true, Available: false}, 1)

@@ -75,7 +75,7 @@ func TestAntigravityCapabilitiesRefreshOnClientVersionChange(t *testing.T) {
 	}
 }
 
-func TestAntigravityVersionChangeRejectsUnverifiedPersistedHints(t *testing.T) {
+func TestAntigravityVersionChangeKeepsPersistedHintsAsStaleFallback(t *testing.T) {
 	resetAntigravityCapabilityCache()
 	t.Cleanup(resetAntigravityCapabilityCache)
 	currentUA := overrideAntigravityModelUserAgent(t)
@@ -83,10 +83,7 @@ func TestAntigravityVersionChangeRejectsUnverifiedPersistedHints(t *testing.T) {
 	auth := antigravityTestAuth("version-persisted", "https://version.invalid")
 	auth.Metadata[antigravityPersistedHintsMetaKey] = buildPersistedAntigravityCapabilityHintsValue(
 		"project-version-persisted", "https://version.invalid",
-		antigravityModelCapabilityHints{
-			ModelIDs:         map[string]struct{}{"gemini-3-flash": {}},
-			grantFingerprint: coreauth.AntigravityAuthGrantFingerprint(auth),
-		},
+		antigravityModelCapabilityHints{ModelIDs: map[string]struct{}{"old": {}}},
 	)
 	var calls atomic.Int32
 	previous := http.DefaultTransport
@@ -102,8 +99,8 @@ func TestAntigravityVersionChangeRejectsUnverifiedPersistedHints(t *testing.T) {
 	svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), auth)
 	currentUA.Store(antigravityNewTestUA)
 	hints := svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), auth)
-	if hints.ModelIDs != nil {
-		t.Fatal("unverified persisted hints crossed the client-version boundary")
+	if _, ok := hints.ModelIDs["old"]; !ok {
+		t.Fatal("failed version refresh discarded the persisted fallback")
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("persisted hints suppressed the new version probe: requests=%d", calls.Load())
@@ -116,7 +113,7 @@ func TestAntigravityVersionChangeRejectsUnverifiedPersistedHints(t *testing.T) {
 	}
 }
 
-func TestAntigravityVersionChangeWithFreshPersistedHintsStillProbes(t *testing.T) {
+func TestAntigravityVersionChangeWithFreshPersistedHintsStillProbesAndKeepsFallback(t *testing.T) {
 	resetAntigravityCapabilityCache()
 	t.Cleanup(resetAntigravityCapabilityCache)
 	currentUA := overrideAntigravityModelUserAgent(t)
@@ -131,11 +128,10 @@ func TestAntigravityVersionChangeWithFreshPersistedHintsStillProbes(t *testing.T
 	auth.Metadata[antigravityPersistedHintsMetaKey] = buildPersistedAntigravityCapabilityHintsValue(
 		"project-version-fresh-persisted", "https://version.invalid",
 		antigravityModelCapabilityHints{
-			ModelIDs:         map[string]struct{}{"gemini-3-flash": {}},
+			ModelIDs:         map[string]struct{}{"old": {}},
 			updatedAt:        baseTime.Add(-5 * time.Minute),
 			expiresAt:        baseTime.Add(antigravityCapabilityCacheTTL - 5*time.Minute),
 			routeFingerprint: sdkauth.AntigravityCapabilityRouteFingerprint("", antigravityOldTestUA),
-			grantFingerprint: coreauth.AntigravityAuthGrantFingerprint(auth),
 		},
 	)
 
@@ -149,18 +145,19 @@ func TestAntigravityVersionChangeWithFreshPersistedHintsStillProbes(t *testing.T
 
 	// Same client version reuses the fresh persisted hints without issuing a network probe.
 	hintsSame := svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), auth)
-	if _, ok := hintsSame.ModelIDs["gemini-3-flash"]; !ok {
+	if _, ok := hintsSame.ModelIDs["old"]; !ok {
 		t.Fatal("same version did not restore persisted hints")
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("same version with fresh persisted hints probed upstream: calls=%d", calls.Load())
 	}
 
-	// Changing versions requires a catalog verified on that route.
+	// Switching client version must not treat the old version's persisted hints as fresh,
+	// while still keeping them as stale fallback when the new-version probe fails.
 	currentUA.Store(antigravityNewTestUA)
 	hintsNew := svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), auth)
-	if hintsNew.ModelIDs != nil {
-		t.Fatal("old-version hints became authorized after failed new-version probe")
+	if _, ok := hintsNew.ModelIDs["old"]; !ok {
+		t.Fatal("failed new-version probe discarded persisted stale fallback")
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("fresh persisted hints from old version suppressed new-version probe: calls=%d", calls.Load())

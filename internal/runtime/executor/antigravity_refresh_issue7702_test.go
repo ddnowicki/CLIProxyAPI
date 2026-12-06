@@ -8,8 +8,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // TestIssue7702AntigravityPostRefreshCreditsHasBoundedTimeout reproduces issue
@@ -73,7 +71,7 @@ func TestIssue7702AntigravityPostRefreshCreditsHasBoundedTimeout(t *testing.T) {
 		<-timer.C
 		synctest.Wait()
 
-		stateVal, ok := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(auth))
+		stateVal, ok := antigravityCreditsHintRefreshByID.Load(auth.ID)
 		if !ok {
 			t.Fatal("expected credits refresh state to be registered for auth")
 		}
@@ -98,8 +96,6 @@ func TestIssue7702AntigravityPostRefreshCreditsHasBoundedTimeout(t *testing.T) {
 		recovered := issue6199AntigravityAuth(t.Name(), t.Name()+"-refresh")
 		issue6199RefreshForCreditsLifecycle(t, executor, ctx, recovered)
 		synctest.Wait()
-		if hint, ok := cliproxyauth.GetAntigravityCreditsHintForAuth(updated); !ok || !hint.Available || hint.CreditAmount != 900 {
-			t.Fatalf("published credits hint = %+v (found=%v), want available balance 900", hint, ok)
-		}
+		issue6199AssertCreditsBalance(t, updated, 900)
 	})
 }

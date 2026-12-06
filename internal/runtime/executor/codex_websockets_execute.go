@@ -27,9 +27,9 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	}
 
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	isCompat, errExpand := e.expandCodexResponsesCompaction(ctx, auth, &req, &opts, baseModel)
+	isCompat, errExpand := e.expandCodexResponsesCompaction(auth, &req, &opts, baseModel)
 	if errExpand != nil {
-		return resp, compactionExpandError(errExpand)
+		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
 	}
 	if e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
 		return e.CodexExecutor.executeCodexResponsesCompaction(ctx, auth, req, opts)

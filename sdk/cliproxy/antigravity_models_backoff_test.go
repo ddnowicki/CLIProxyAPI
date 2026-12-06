@@ -248,7 +248,6 @@ func TestAntigravityForbiddenBackoffPersistsAcrossTokenRotationAndCapsAt60Minute
 	manager := coreauth.NewManager(nil, nil, nil)
 	svc := &Service{cfg: &config.Config{}, coreManager: manager}
 	auth := antigravityTestAuth("forbidden-backoff", server.URL)
-	auth.Metadata["refresh_token"] = "refresh-forbidden-backoff"
 	auth, errRegister := manager.Register(t.Context(), auth)
 	if errRegister != nil {
 		t.Fatal(errRegister)
@@ -446,10 +445,7 @@ func TestAntigravityDisabledAuthSkipsModelCapabilityProbe(t *testing.T) {
 			auth := antigravityTestAuth("disabled-"+tc.name, server.URL)
 			auth.Metadata[antigravityPersistedHintsMetaKey] = buildPersistedAntigravityCapabilityHintsValue(
 				"project-disabled-"+tc.name, server.URL,
-				antigravityModelCapabilityHints{
-					ModelIDs:         map[string]struct{}{"gemini-3.1-flash-lite": {}},
-					grantFingerprint: coreauth.AntigravityAuthGrantFingerprint(auth),
-				},
+				antigravityModelCapabilityHints{ModelIDs: map[string]struct{}{"gemini-3.1-flash-lite": {}}},
 			)
 			tc.mutate(auth)
 			registered, errRegister := manager.Register(t.Context(), auth)
@@ -576,14 +572,11 @@ func TestAntigravityUnauthenticatedAuthSkipsModelCapabilityProbe(t *testing.T) {
 			manager := coreauth.NewManager(nil, nil, nil)
 			svc := &Service{cfg: &config.Config{}, coreManager: manager}
 			auth := antigravityTestAuth("unauth-"+tc.name, server.URL)
-			tc.mutate(auth)
 			auth.Metadata[antigravityPersistedHintsMetaKey] = buildPersistedAntigravityCapabilityHintsValue(
 				"project-unauth-"+tc.name, server.URL,
-				antigravityModelCapabilityHints{
-					ModelIDs:         map[string]struct{}{"gemini-3.1-flash-lite": {}},
-					grantFingerprint: coreauth.AntigravityAuthGrantFingerprint(auth),
-				},
+				antigravityModelCapabilityHints{ModelIDs: map[string]struct{}{"gemini-3.1-flash-lite": {}}},
 			)
+			tc.mutate(auth)
 			registered, errRegister := manager.Register(t.Context(), auth)
 			if errRegister != nil {
 				t.Fatal(errRegister)
@@ -629,9 +622,9 @@ func TestAntigravityUnauthenticatedAuthSkipsModelCapabilityProbe(t *testing.T) {
 				t.Fatalf("nextAntigravityModelRefreshDelay=%s want %s (unauthenticated auth must be skipped)", delay, antigravityRefreshScanInterval)
 			}
 
-			// Persisted authorization must not be revived for a credential that cannot probe.
-			if cached := svc.cachedAntigravityHints(registered); cached.ModelIDs != nil {
-				t.Fatalf("cachedAntigravityHints=%v, want no authorized catalog", cached.ModelIDs)
+			// Persisted capability hints remain readable for non-disabled credentials.
+			if cached := svc.cachedAntigravityHints(registered); len(cached.ModelIDs) != 1 {
+				t.Fatalf("cachedAntigravityHints=%v, want persisted fallback preserved", cached.ModelIDs)
 			}
 
 			// Once credentials recover with a valid fresh token, probing resumes cleanly.

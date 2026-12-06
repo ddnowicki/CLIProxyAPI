@@ -2,12 +2,10 @@
 package thinking
 
 import (
-	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
@@ -342,7 +340,7 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		if log.IsLevelEnabled(log.DebugLevel) && (modelInfo.Thinking != nil || modelInfo.UserDefined) {
 			if config := extractCodexUsageConfigDoc(doc, docValid); hasThinkingConfig(config) {
 				fields := log.Fields{
-					"provider": providerKey,
+					"provider": providerFormat,
 					"model":    modelInfo.ID,
 					"mode":     config.Mode,
 					"budget":   config.Budget,
@@ -358,7 +356,7 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		}
 		return modified, nil
 	}
-	if !isPluginApplier && fromFormat == "claude" && providerFormat == "claude" && !suffixResult.HasSuffix && (!docValid || !doc.Get("thinking").Exists() || doc.Get("thinking").Type == ojson.Null) {
+	if !isPluginApplier && fromFormat == "claude" && providerFormat == "claude" && !suffixResult.HasSuffix && (!docValid || !doc.Get("thinking").Exists()) {
 		// Native Claude effort is independent of thinking activation.
 		if applySummaryConfigForProviderDoc(doc, docValid, providerFormat, baseModel, providerKey, modelInfo, summaryConfig) {
 			modified = true
@@ -370,39 +368,22 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		return modified || userMod, errUser
 	}
 	if modelInfo.Thinking == nil {
-		if responseTarget {
-			if stripResponsesEffortDoc(doc, docValid) {
-				log.WithFields(log.Fields{
-					"model":    baseModel,
-					"provider": providerFormat,
-				}).Debug("thinking: model does not support thinking, stripping config |")
-				return true, nil
-			}
-			log.WithFields(log.Fields{
-				"provider": providerFormat,
-				"model":    baseModel,
-			}).Debug("thinking: model does not support thinking, passthrough |")
-			return modified, nil
-		}
 		config := extractThinkingConfigDoc(doc, docValid, providerFormat)
-		hasRawThinkingField := docValid && ((providerFormat == "claude" && doc.Get("thinking").Exists()) ||
-			(providerFormat == "openai" && doc.Get("reasoning_effort").Exists()))
-		if hasThinkingConfig(config) || summaryConfig.Mode != SummaryUnspecified || hasRawThinkingField {
+		if hasThinkingConfig(config) || summaryConfig.Mode != SummaryUnspecified {
 			log.WithFields(log.Fields{
 				"model":    baseModel,
 				"provider": providerFormat,
 			}).Debug("thinking: model does not support thinking, stripping config |")
+			if responseTarget {
+				if stripResponsesEffortDoc(doc, docValid) {
+					modified = true
+				}
+				return modified, nil
+			}
 			if docValid && stripThinkingFieldsDoc(doc, providerFormat) {
 				modified = true
 			}
 			return modified, nil
-		}
-		if docValid && (providerFormat == "gemini" || providerFormat == "antigravity" || providerFormat == "interactions") && stripThinkingFieldsDoc(doc, providerFormat) {
-			log.WithFields(log.Fields{
-				"model":    baseModel,
-				"provider": providerFormat,
-			}).Debug("thinking: model does not support thinking, stripping config |")
-			return true, nil
 		}
 		log.WithFields(log.Fields{
 			"provider": providerFormat,
@@ -419,7 +400,7 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 			config = ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(strings.TrimSpace(suffixResult.RawSuffix))}
 		}
 		log.WithFields(log.Fields{
-			"provider": providerKey,
+			"provider": providerFormat,
 			"model":    model,
 			"mode":     config.Mode,
 			"budget":   config.Budget,
@@ -438,7 +419,7 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		}
 		if hasThinkingConfig(config) {
 			log.WithFields(log.Fields{
-				"provider": providerKey,
+				"provider": providerFormat,
 				"model":    modelInfo.ID,
 				"mode":     config.Mode,
 				"budget":   config.Budget,
@@ -489,7 +470,7 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 	}
 
 	log.WithFields(log.Fields{
-		"provider": providerKey,
+		"provider": providerFormat,
 		"model":    modelInfo.ID,
 		"mode":     validated.Mode,
 		"budget":   validated.Budget,
@@ -646,7 +627,7 @@ func applyUserDefinedModelDoc(doc *ojson.Doc, docValid bool, modelInfo *registry
 	if suffixResult.HasSuffix {
 		config = parseSuffixToConfig(suffixResult.RawSuffix, toFormat, modelID)
 		log.WithFields(log.Fields{
-			"provider": providerKey,
+			"provider": toFormat,
 			"model":    modelID,
 			"mode":     config.Mode,
 			"budget":   config.Budget,
@@ -662,7 +643,7 @@ func applyUserDefinedModelDoc(doc *ojson.Doc, docValid bool, modelInfo *registry
 		}
 		if hasThinkingConfig(config) {
 			log.WithFields(log.Fields{
-				"provider": providerKey,
+				"provider": toFormat,
 				"model":    modelID,
 				"mode":     config.Mode,
 				"budget":   config.Budget,
@@ -697,7 +678,7 @@ func applyUserDefinedModelDoc(doc *ojson.Doc, docValid bool, modelInfo *registry
 		config = normalizeUserDefinedConfig(config, modelInfo, fromFormat, toFormat)
 	}
 	log.WithFields(log.Fields{
-		"provider": providerKey,
+		"provider": toFormat,
 		"model":    modelID,
 		"mode":     config.Mode,
 		"budget":   config.Budget,
@@ -801,6 +782,11 @@ func RequestedAntigravityThinkingLevel(body []byte, provider, model string) Thin
 			config = extractAntigravityInteractionsThinking(body)
 		default:
 			config = extractThinkingConfigForUsage(body, provider)
+			if !hasThinkingConfig(config) && (provider == "gemini" || provider == "antigravity") {
+				config = extractGeminiConfigFromGetter(func(path string) ojson.Result {
+					return ojson.GetBytesNoCopy(body, strings.Replace(path, ".thinkingConfig.", ".thinking_config.", 1))
+				}, provider)
+			}
 		}
 	}
 	switch config.Mode {
@@ -918,12 +904,11 @@ func extractClaudeConfig(body []byte) ThinkingConfig {
 }
 
 func extractClaudeConfigFromGetter(get func(string) ojson.Result) ThinkingConfig {
-	thinkingNode := get("thinking")
 	thinkingType := get("thinking.type").String()
 	if thinkingType == "disabled" {
 		return ThinkingConfig{Mode: ModeNone, Budget: 0}
 	}
-	if !thinkingNode.Exists() || thinkingNode.Type == ojson.Null || thinkingType == "adaptive" || thinkingType == "auto" {
+	if !get("thinking").Exists() || thinkingType == "adaptive" || thinkingType == "auto" {
 		if effort := get("output_config.effort"); effort.Exists() && effort.Type == ojson.String {
 			value := strings.ToLower(strings.TrimSpace(effort.String()))
 			if value == "" {
@@ -941,7 +926,7 @@ func extractClaudeConfigFromGetter(get func(string) ojson.Result) ThinkingConfig
 		return ThinkingConfig{}
 	}
 
-	if budget := get("thinking.budget_tokens"); budget.Type == ojson.Number {
+	if budget := get("thinking.budget_tokens"); budget.Exists() {
 		value := int(budget.Int())
 		switch value {
 		case 0:
@@ -995,13 +980,14 @@ func extractGeminiConfigFromGetter(get func(string) ojson.Result, provider strin
 		}
 	}
 
-	var budget ojson.Result
+	var level, budget ojson.Result
 	for _, prefix := range prefixes {
-		if cfg := geminiThinkingLevelConfig(get(prefix + ".thinkingLevel")); hasThinkingConfig(cfg) {
-			return cfg
-		}
-		if cfg := geminiThinkingLevelConfig(get(prefix + ".thinking_level")); hasThinkingConfig(cfg) {
-			return cfg
+		if level.Type != ojson.String || strings.TrimSpace(level.String()) == "" {
+			if v := get(prefix + ".thinkingLevel"); v.Type == ojson.String && strings.TrimSpace(v.String()) != "" {
+				level = v
+			} else if v = get(prefix + ".thinking_level"); v.Type == ojson.String && strings.TrimSpace(v.String()) != "" {
+				level = v
+			}
 		}
 		if budget.Type != ojson.Number {
 			if v := get(prefix + ".thinkingBudget"); v.Type == ojson.Number {
@@ -1011,49 +997,22 @@ func extractGeminiConfigFromGetter(get func(string) ojson.Result, provider strin
 			}
 		}
 	}
-	return geminiThinkingConfigFromValues(ojson.Result{}, budget)
-}
-
-func geminiThinkingLevelConfig(level ojson.Result) ThinkingConfig {
-	switch level.Type {
-	case ojson.String:
-		return thinkingConfigFromLevelString(level.String())
-	case ojson.Number:
-		code, ok := util.ParseExactJSONInt64(level)
-		if !ok {
-			return ThinkingConfig{}
-		}
-		mapped := antigravitycatalog.NormalizeThinkingLevelInt(code)
-		if mapped == "" {
-			return ThinkingConfig{}
-		}
-		return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(mapped)}
-	default:
-		return ThinkingConfig{}
-	}
-}
-
-func thinkingConfigFromLevelString(raw string) ThinkingConfig {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ThinkingConfig{}
-	}
-	lower := strings.ToLower(trimmed)
-	switch lower {
-	case "none":
-		return ThinkingConfig{Mode: ModeNone, Budget: 0}
-	case "auto":
-		return ThinkingConfig{Mode: ModeAuto, Budget: -1}
-	}
-	if _, ok := ConvertLevelToBudget(lower); ok {
-		return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(lower)}
-	}
-	return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(trimmed)}
+	return geminiThinkingConfigFromValues(level, budget)
 }
 
 func geminiThinkingConfigFromValues(level, budget ojson.Result) ThinkingConfig {
-	if cfg := geminiThinkingLevelConfig(level); hasThinkingConfig(cfg) {
-		return cfg
+	if level.Type == ojson.String {
+		value := strings.TrimSpace(level.String())
+		if value != "" {
+			switch strings.ToLower(value) {
+			case "none":
+				return ThinkingConfig{Mode: ModeNone, Budget: 0}
+			case "auto":
+				return ThinkingConfig{Mode: ModeAuto, Budget: -1}
+			default:
+				return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(value)}
+			}
+		}
 	}
 	if budget.Type == ojson.Number {
 		value := int(budget.Int())
@@ -1084,21 +1043,12 @@ func extractInteractionsConfigFromGetter(get func(string) ojson.Result) Thinking
 		"generation_config.thinking_config.thinkingLevel",
 		"generation_config.thinkingConfig.thinking_level",
 		"generation_config.thinkingConfig.thinkingLevel",
-		"generationConfig.thinking_level",
-		"generationConfig.thinkingLevel",
-		"generationConfig.thinking_config.thinking_level",
-		"generationConfig.thinking_config.thinkingLevel",
-		"generationConfig.thinkingConfig.thinking_level",
-		"generationConfig.thinkingConfig.thinkingLevel",
 	} {
 		level := get(path)
-		if level.Type != ojson.String {
+		if !level.Exists() {
 			continue
 		}
 		value := strings.ToLower(strings.TrimSpace(level.String()))
-		if value == "" {
-			continue
-		}
 		switch value {
 		case "none":
 			return ThinkingConfig{Mode: ModeNone, Budget: 0}
@@ -1116,17 +1066,12 @@ func extractInteractionsConfigFromGetter(get func(string) ojson.Result) Thinking
 		"generation_config.thinking_config.thinkingBudget",
 		"generation_config.thinkingConfig.thinking_budget",
 		"generation_config.thinkingConfig.thinkingBudget",
-		"generationConfig.thinking_budget",
-		"generationConfig.thinkingBudget",
-		"generationConfig.thinking_config.thinking_budget",
-		"generationConfig.thinking_config.thinkingBudget",
-		"generationConfig.thinkingConfig.thinking_budget",
-		"generationConfig.thinkingConfig.thinkingBudget",
 	} {
-		value, ok := parseInteractionsBudgetValue(get(path))
-		if !ok {
+		budget := get(path)
+		if !budget.Exists() {
 			continue
 		}
+		value := int(budget.Int())
 		switch value {
 		case 0:
 			return ThinkingConfig{Mode: ModeNone, Budget: 0}
@@ -1140,25 +1085,6 @@ func extractInteractionsConfigFromGetter(get func(string) ojson.Result) Thinking
 	return ThinkingConfig{}
 }
 
-func parseInteractionsBudgetValue(budget ojson.Result) (int, bool) {
-	switch budget.Type {
-	case ojson.Number:
-		return int(budget.Int()), true
-	case ojson.String:
-		raw := strings.TrimSpace(budget.String())
-		if raw == "" {
-			return 0, false
-		}
-		value, errParse := strconv.Atoi(raw)
-		if errParse != nil {
-			return 0, false
-		}
-		return value, true
-	default:
-		return 0, false
-	}
-}
-
 func extractOpenAIConfig(body []byte) ThinkingConfig {
 	return extractOpenAIConfigFromGetter(func(path string) ojson.Result {
 		return ojson.GetBytesNoCopy(body, path)
@@ -1166,9 +1092,13 @@ func extractOpenAIConfig(body []byte) ThinkingConfig {
 }
 
 func extractOpenAIConfigFromGetter(get func(string) ojson.Result) ThinkingConfig {
-	if effort := get("reasoning_effort"); effort.Type == ojson.String {
-		if cfg := thinkingConfigFromLevelString(effort.String()); hasThinkingConfig(cfg) {
-			return cfg
+	if effort := get("reasoning_effort"); effort.Exists() {
+		value := effort.String()
+		if strings.TrimSpace(value) != "" {
+			if value == "none" {
+				return ThinkingConfig{Mode: ModeNone, Budget: 0}
+			}
+			return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(value)}
 		}
 	}
 	return extractOpenAIGoogleThinkingFallbackConfigFromGetter(get)
@@ -1221,8 +1151,12 @@ func extractCodexConfig(body []byte) ThinkingConfig {
 }
 
 func extractCodexConfigFromGetter(get func(string) ojson.Result) ThinkingConfig {
-	if effort := get("reasoning.effort"); effort.Type == ojson.String {
-		return thinkingConfigFromLevelString(effort.String())
+	if effort := get("reasoning.effort"); effort.Exists() {
+		value := effort.String()
+		if value == "none" {
+			return ThinkingConfig{Mode: ModeNone, Budget: 0}
+		}
+		return ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(value)}
 	}
 	return ThinkingConfig{}
 }

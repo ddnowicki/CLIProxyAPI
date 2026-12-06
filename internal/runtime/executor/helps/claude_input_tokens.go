@@ -36,9 +36,6 @@ func NewClaudeInputTokenState(sourceFormat, upstreamFormat, responseFormat sdktr
 	enabled := sourceFormat == sdktranslator.FormatClaude &&
 		upstreamFormat != sdktranslator.FormatClaude &&
 		responseFormat == sdktranslator.FormatClaude
-	if !enabled {
-		originalRequest = nil
-	}
 	return &ClaudeInputTokenState{
 		upstreamFormat:  upstreamFormat,
 		responseFormat:  responseFormat,
@@ -320,7 +317,6 @@ func (state *ClaudeInputTokenState) apply(ctx context.Context, chunks [][]byte) 
 			continue
 		}
 		state.handled = true
-		state.originalRequest = nil
 		chunks[i] = updated
 		break
 	}

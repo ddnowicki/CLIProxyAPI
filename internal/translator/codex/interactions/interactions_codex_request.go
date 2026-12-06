@@ -121,12 +121,8 @@ func copyInteractionsGenerationConfigToCodexDoc(doc *ojson.Doc, root ojson.Resul
 		{"truncation", "truncation"},
 		{"tool_choice", "tool_choice"},
 		{"toolChoice", "tool_choice"},
-	}
-	for _, sourcePath := range []string{"service_tier", "serviceTier"} {
-		if tier := translatorcommon.NormalizeCodexServiceTier(cfg.Get(sourcePath)); tier != "" {
-			_ = doc.Set("service_tier", tier)
-			break
-		}
+		{"service_tier", "service_tier"},
+		{"serviceTier", "service_tier"},
 	}
 	hasToolChoice := false
 	for _, paths := range copyRawPaths {
@@ -431,7 +427,7 @@ func copyInteractionsCodexTopLevelDoc(doc *ojson.Doc, root ojson.Result) {
 			}
 		}
 	}
-	if serviceTier := translatorcommon.NormalizeCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
+	if serviceTier := normalizeInteractionsCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
 		_ = doc.Set("service_tier", serviceTier)
 	}
 	if toolChoice := root.Get("tool_choice"); toolChoice.Exists() {
@@ -797,6 +793,17 @@ func interactionsCodexDefaultRole(role, fallback string) string {
 		return fallback
 	}
 	return "user"
+}
+
+func normalizeInteractionsCodexServiceTier(serviceTier ojson.Result) string {
+	if !serviceTier.Exists() || serviceTier.Type != ojson.String {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(serviceTier.String())) {
+	case "priority", "fast":
+		return "priority"
+	}
+	return ""
 }
 
 func codexInputAudioFormatFromMIME(mimeType string) string {

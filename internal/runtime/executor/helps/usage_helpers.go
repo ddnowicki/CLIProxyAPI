@@ -44,7 +44,6 @@ type UsageReporter struct {
 	authIndex            string
 	authMu               sync.RWMutex
 	accessTokenHash      string
-	requestScopedCfg     *internalconfig.Config
 	requestScopedRules   []internalconfig.RequestScopedErrorRule
 	authType             string
 	apiKey               string
@@ -59,7 +58,6 @@ type UsageReporter struct {
 	generate             bool
 	stream               bool
 	requestedAt          time.Time
-	completedAt          time.Time
 	ttftMu               sync.RWMutex
 	ttft                 time.Duration
 	firstPacketDuration  time.Duration
@@ -133,35 +131,33 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 	if traceID == "" {
 		traceID = internallogging.GetRequestID(ctx)
 	}
-	requestScopedCfg := cliproxyauth.RequestScopedErrorConfigFromContext(ctx)
 	reporter := &UsageReporter{
-		requestID:        uuid.NewString(),
-		requestScopedCfg: requestScopedCfg,
-		traceID:          traceID,
-		selectionID:      usage.SelectionIDFromContext(ctx),
-		homeSelection:    usage.HomeSelectionFromContext(ctx),
-		provider:         provider,
-		baseURL:          baseURL,
-		model:            model,
-		alias:            strings.TrimSpace(alias),
-		requestedAt:      time.Now(),
-		apiKey:           apiKey,
-		accessProvider:   accessProvider,
-		isNativeKey:      isNativeKey,
-		sessionID:        sessionID,
-		parentSessionID:  parentSessionID,
-		source:           resolveUsageSource(auth, apiKey),
-		authType:         resolveUsageAuthType(auth),
-		reasoning:        usage.ReasoningEffortFromContext(ctx),
-		serviceTier:      usage.ServiceTierFromContext(ctx),
-		generate:         usage.GenerateFromContext(ctx),
-		stream:           usage.StreamFromContext(ctx),
+		requestID:       uuid.NewString(),
+		traceID:         traceID,
+		selectionID:     usage.SelectionIDFromContext(ctx),
+		homeSelection:   usage.HomeSelectionFromContext(ctx),
+		provider:        provider,
+		baseURL:         baseURL,
+		model:           model,
+		alias:           strings.TrimSpace(alias),
+		requestedAt:     time.Now(),
+		apiKey:          apiKey,
+		accessProvider:  accessProvider,
+		isNativeKey:     isNativeKey,
+		sessionID:       sessionID,
+		parentSessionID: parentSessionID,
+		source:          resolveUsageSource(auth, apiKey),
+		authType:        resolveUsageAuthType(auth),
+		reasoning:       usage.ReasoningEffortFromContext(ctx),
+		serviceTier:     usage.ServiceTierFromContext(ctx),
+		generate:        usage.GenerateFromContext(ctx),
+		stream:          usage.StreamFromContext(ctx),
 	}
 	if auth != nil {
 		reporter.authID = auth.ID
 		reporter.authIndex = auth.EnsureIndex()
 		reporter.accessTokenHash = authAccessTokenSHA256(auth)
-		reporter.requestScopedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, requestScopedCfg)
+		reporter.requestScopedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, cliproxyauth.RequestScopedErrorConfigFromContext(ctx))
 	}
 	return reporter
 }
@@ -172,18 +168,6 @@ func (r *UsageReporter) SetAttemptModel(model string) {
 	if r != nil {
 		r.model = model
 	}
-}
-
-// MarkAdditionalHomeUsage marks this phase as part of an already counted execution.
-func (r *UsageReporter) MarkAdditionalHomeUsage() {
-	if r.homeSelection != nil {
-		r.homeSelection.Additional = true
-	}
-}
-
-// MarkUpstreamComplete captures the phase latency before a buffered response is processed.
-func (r *UsageReporter) MarkUpstreamComplete() {
-	r.completedAt = time.Now()
 }
 
 // SetStream records whether the request was executed in streaming mode.
@@ -251,7 +235,7 @@ func isHierarchyParent(primary, parent string) bool {
 	idx1 := strings.Index(primary, ":")
 	idx2 := strings.Index(parent, ":")
 	if idx1 > 0 && idx2 > 0 && primary[:idx1] == parent[:idx2] {
-		return primary[:idx1] != "msg"
+		return true
 	}
 	if idx1 == -1 && idx2 == -1 {
 		return true
@@ -266,11 +250,13 @@ func (r *UsageReporter) UpdateAccessTokenFingerprint(auth *cliproxyauth.Auth) {
 	}
 	var updatedRules []internalconfig.RequestScopedErrorRule
 	if auth != nil {
-		updatedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, r.requestScopedCfg)
+		updatedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, nil)
 	}
 	r.authMu.Lock()
 	r.accessTokenHash = authAccessTokenSHA256(auth)
-	r.requestScopedRules = updatedRules
+	if len(updatedRules) > 0 {
+		r.requestScopedRules = updatedRules
+	}
 	r.authMu.Unlock()
 }
 
@@ -853,11 +839,7 @@ func (r *UsageReporter) latency() time.Duration {
 	if r == nil || r.requestedAt.IsZero() {
 		return 0
 	}
-	completedAt := r.completedAt
-	if completedAt.IsZero() {
-		completedAt = time.Now()
-	}
-	latency := completedAt.Sub(r.requestedAt)
+	latency := time.Since(r.requestedAt)
 	if latency < 0 {
 		return 0
 	}
@@ -1037,7 +1019,6 @@ func resolveUsageAuthType(auth *cliproxyauth.Auth) string {
 type StreamUsageBuffer struct {
 	detail                       usage.Detail
 	ok                           bool
-	measurements                 []usage.Measurement
 	responseModel                string
 	seenClaudeToolUseIDs         map[string]struct{}
 	seenClaudeToolResultIDs      map[string]struct{}
@@ -1112,13 +1093,6 @@ func (b *StreamUsageBuffer) Observe(detail usage.Detail, ok bool) {
 	if b == nil || !ok {
 		return
 	}
-	if incoming := detail.MeasurementSlice(); len(incoming) > 0 {
-		b.ObserveMeasurements(incoming)
-		detail.Measurements = nil
-		if detail == (usage.Detail{}) {
-			return
-		}
-	}
 	responseServiceTier := strings.TrimSpace(detail.ResponseServiceTier)
 	if responseServiceTier == "" || hasNonZeroTokenUsage(detail) || hasStructuredUsageDetail(detail) {
 		preservedTier := b.detail.ResponseServiceTier
@@ -1138,35 +1112,6 @@ func (b *StreamUsageBuffer) Observe(detail usage.Detail, ok bool) {
 	}
 	b.applyGeminiStreamObservations()
 	b.ok = true
-}
-
-// ObserveMeasurements attaches optional upstream-metered usage measurements to
-// the stream buffer without altering token accounting or token observation state.
-func (b *StreamUsageBuffer) ObserveMeasurements(items []usage.Measurement) {
-	if b == nil || len(items) == 0 {
-		return
-	}
-	merged := MergeUsageMeasurements(b.measurements, items)
-	if len(merged) == 0 {
-		return
-	}
-	b.measurements = merged
-}
-
-// Measurements returns a deep copy of the stream's observed upstream measurements.
-func (b *StreamUsageBuffer) Measurements() []usage.Measurement {
-	if b == nil || len(b.measurements) == 0 {
-		return nil
-	}
-	return usage.CloneMeasurements(b.measurements)
-}
-
-func (b *StreamUsageBuffer) publishDetail() usage.Detail {
-	detail := b.detail
-	if len(b.measurements) > 0 {
-		detail.Measurements = usage.MeasurementsPtr(b.measurements)
-	}
-	return detail
 }
 
 func (b *StreamUsageBuffer) rememberGeminiCandidateArtifacts(detail *usage.Detail) {
@@ -1619,13 +1564,13 @@ func (b *StreamUsageBuffer) applyClaudeStreamToolObservations() {
 
 // Publish emits the latest observed usage detail, if any.
 func (b *StreamUsageBuffer) Publish(ctx context.Context, reporter *UsageReporter) bool {
-	if b == nil || (!b.ok && len(b.measurements) == 0) || reporter == nil {
+	if b == nil || !b.ok || reporter == nil {
 		return false
 	}
 	if b.responseModel != "" && reporter.ResponseModel() == "" {
 		reporter.SetResponseModel(b.responseModel)
 	}
-	reporter.Publish(ctx, b.publishDetail())
+	reporter.Publish(ctx, b.detail)
 	return true
 }
 
@@ -1637,7 +1582,7 @@ func (b *StreamUsageBuffer) PublishFailure(ctx context.Context, reporter *UsageR
 	if b.responseModel != "" && reporter.ResponseModel() == "" {
 		reporter.SetResponseModel(b.responseModel)
 	}
-	reporter.PublishFailureWithDetail(ctx, b.publishDetail(), errs...)
+	reporter.PublishFailureWithDetail(ctx, b.detail, errs...)
 	return true
 }
 
@@ -4069,15 +4014,12 @@ func ParseAntigravityStreamUsage(line []byte) (usage.Detail, bool) {
 		return usage.Detail{}, false
 	}
 	hasCamel := bytes.Contains(payload, geminiUsageMetaMarker)
-	hasSnake := bytes.Contains(payload, geminiUsageMetaSnakeMarker)
+	hasSnake := !hasCamel && bytes.Contains(payload, geminiUsageMetaSnakeMarker)
 	if (!hasCamel && !hasSnake) || !ojson.ValidBytes(payload) {
 		return usage.Detail{}, false
 	}
 	root := util.ParseGJSONBytesNoCopy(payload)
 	node := root.Get("response.usageMetadata")
-	if !node.Exists() && hasSnake {
-		node = root.Get("response.usage_metadata")
-	}
 	if !node.Exists() && hasCamel {
 		node = root.Get("usageMetadata")
 	}
@@ -4094,87 +4036,11 @@ func ParseAntigravityStreamUsage(line []byte) (usage.Detail, bool) {
 	return detail, true
 }
 
-const stopWithoutUsageTTL = 10 * time.Minute
-
-type stopWithoutUsageEntry struct {
-	mu      sync.Mutex
-	timer   *time.Timer
-	stopped bool
-}
-
-func (e *stopWithoutUsageEntry) start(d time.Duration, fn func()) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.stopped {
-		return
-	}
-	e.timer = time.AfterFunc(d, fn)
-}
-
-func (e *stopWithoutUsageEntry) stop() {
-	e.mu.Lock()
-	e.stopped = true
-	timer := e.timer
-	e.timer = nil
-	e.mu.Unlock()
-	if timer != nil {
-		timer.Stop()
-	}
-}
-
-var (
-	stopChunkWithoutUsage sync.Map
-	traceIDMarker         = []byte(`"traceId"`)
-	traceIDSnakeMarker    = []byte(`"trace_id"`)
-)
+var stopChunkWithoutUsage sync.Map
 
 func rememberStopWithoutUsage(traceID string) {
-	entry := &stopWithoutUsageEntry{}
-	if prev, loaded := stopChunkWithoutUsage.Swap(traceID, entry); loaded {
-		if prevEntry, ok := prev.(*stopWithoutUsageEntry); ok && prevEntry != nil {
-			prevEntry.stop()
-		}
-	}
-	entry.start(stopWithoutUsageTTL, func() {
-		stopChunkWithoutUsage.CompareAndDelete(traceID, entry)
-	})
-}
-
-func consumeStopWithoutUsage(traceID string) bool {
-	prev, loaded := stopChunkWithoutUsage.LoadAndDelete(traceID)
-	if !loaded {
-		return false
-	}
-	if prevEntry, ok := prev.(*stopWithoutUsageEntry); ok && prevEntry != nil {
-		prevEntry.stop()
-	}
-	return true
-}
-
-func extractSSETraceID(rawJSON []byte) string {
-	if len(rawJSON) == 0 {
-		return ""
-	}
-	hasCamel := bytes.Contains(rawJSON, traceIDMarker)
-	hasSnake := bytes.Contains(rawJSON, traceIDSnakeMarker)
-	if (!hasCamel && !hasSnake) || !ojson.ValidBytes(rawJSON) {
-		return ""
-	}
-	if hasCamel {
-		if v := ojson.GetBytesNoCopy(rawJSON, "traceId"); v.Exists() && v.Type == ojson.String {
-			if s := strings.TrimSpace(v.String()); s != "" {
-				return strings.Clone(s)
-			}
-		}
-	}
-	if hasSnake {
-		if v := ojson.GetBytesNoCopy(rawJSON, "trace_id"); v.Exists() && v.Type == ojson.String {
-			if s := strings.TrimSpace(v.String()); s != "" {
-				return strings.Clone(s)
-			}
-		}
-	}
-	return ""
+	stopChunkWithoutUsage.Store(traceID, struct{}{})
+	time.AfterFunc(10*time.Minute, func() { stopChunkWithoutUsage.Delete(traceID) })
 }
 
 // FilterSSEUsageMetadata removes usageMetadata from SSE events that are not
@@ -4199,13 +4065,14 @@ func FilterSSEUsageMetadata(payload []byte) []byte {
 			continue
 		}
 		rawJSON := bytes.TrimSpace(line[dataIdx+5:])
-		traceID := extractSSETraceID(rawJSON)
+		traceID := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "traceId").String())
 		if isStopChunkWithoutUsage(rawJSON) && traceID != "" {
 			rememberStopWithoutUsage(traceID)
 			continue
 		}
 		if traceID != "" {
-			if _, ok := stopChunkWithoutUsage.Load(traceID); ok && hasUsageMetadata(rawJSON) && consumeStopWithoutUsage(traceID) {
+			if _, ok := stopChunkWithoutUsage.Load(traceID); ok && hasUsageMetadata(rawJSON) {
+				stopChunkWithoutUsage.Delete(traceID)
 				continue
 			}
 		}
@@ -4243,83 +4110,43 @@ func FilterSSEUsageMetadata(payload []byte) []byte {
 	return bytes.Join(lines, []byte("\n"))
 }
 
-// StripUsageMetadataFromJSON drops usageMetadata/usage_metadata unless a terminal finishReason is present.
+// StripUsageMetadataFromJSON drops usageMetadata unless finishReason is present (terminal).
 // It handles both formats:
 // - Aistudio: candidates.0.finishReason
 // - Antigravity: response.candidates.0.finishReason
 func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 	jsonBytes := bytes.TrimSpace(rawJSON)
-	if len(jsonBytes) == 0 ||
-		(!bytes.Contains(jsonBytes, geminiUsageMetaMarker) && !bytes.Contains(jsonBytes, geminiUsageMetaSnakeMarker)) ||
-		!ojson.ValidBytes(jsonBytes) {
+	if len(jsonBytes) == 0 || !bytes.Contains(jsonBytes, geminiUsageMetaMarker) || !ojson.ValidBytes(jsonBytes) {
 		return rawJSON, false
 	}
 
 	root := util.ParseGJSONBytesNoCopy(jsonBytes)
 	var (
-		hasTerminalFinish bool
-		topUsage          ojson.Result
-		topUsageKey       ojson.Result
-		topUsageIsCamel   bool
-		topUsageKeys      int
-		topHasCamel       bool
-		topHasSnake       bool
-		topHasCPA         bool
-		respUsage         ojson.Result
-		respUsageKey      ojson.Result
-		respUsageIsCamel  bool
-		respUsageKeys     int
-		respHasCamel      bool
-		respHasSnake      bool
-		respHasCPA        bool
+		finishReason string
+		topUsage     ojson.Result
+		respUsage    ojson.Result
+		topUsageKey  ojson.Result
+		respUsageKey ojson.Result
 	)
 	root.ForEach(func(key, val ojson.Result) bool {
 		switch key.String() {
 		case "usageMetadata":
-			topUsageKeys++
-			topHasCamel = true
-			if val.IsObject() {
-				topUsage = val
-				topUsageKey = key
-				topUsageIsCamel = true
-			}
-		case "usage_metadata":
-			topUsageKeys++
-			topHasSnake = true
-			if val.IsObject() && !topUsageIsCamel {
-				topUsage = val
-				topUsageKey = key
-			}
-		case "cpaUsageMetadata":
-			topHasCPA = true
+			topUsage = val
+			topUsageKey = key
 		case "candidates":
-			if !hasTerminalFinish && antigravityCandidatesHaveTerminalFinishReason(val) {
-				hasTerminalFinish = true
+			if finishReason == "" && val.IsArray() {
+				finishReason = strings.TrimSpace(val.Get("0.finishReason").String())
 			}
 		case "response":
 			if val.IsObject() {
 				val.ForEach(func(rk, rv ojson.Result) bool {
 					switch rk.String() {
 					case "usageMetadata":
-						respUsageKeys++
-						respHasCamel = true
-						if rv.IsObject() {
-							respUsage = rv
-							respUsageKey = rk
-							respUsageIsCamel = true
-						}
-					case "usage_metadata":
-						respUsageKeys++
-						respHasSnake = true
-						if rv.IsObject() && !respUsageIsCamel {
-							respUsage = rv
-							respUsageKey = rk
-						}
-					case "cpaUsageMetadata":
-						respHasCPA = true
+						respUsage = rv
+						respUsageKey = rk
 					case "candidates":
-						if !hasTerminalFinish && antigravityCandidatesHaveTerminalFinishReason(rv) {
-							hasTerminalFinish = true
+						if finishReason == "" && rv.IsArray() {
+							finishReason = strings.TrimSpace(rv.Get("0.finishReason").String())
 						}
 					}
 					return true
@@ -4329,28 +4156,24 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 		return true
 	})
 
-	if hasTerminalFinish || (!topUsage.Exists() && !respUsage.Exists()) {
+	if finishReason != "" || (!topUsage.Exists() && !respUsage.Exists()) {
 		return rawJSON, false
 	}
 
-	// Fast single-allocation key rename when only one usageMetadata/usage_metadata key exists
-	// (avoids 2 full-buffer document copies on multi-MB 4K image chunks).
-	if (topUsage.Exists() != respUsage.Exists()) &&
-		((topUsage.Exists() && topUsageKeys == 1 && !topHasCPA) ||
-			(respUsage.Exists() && respUsageKeys == 1 && !respHasCPA)) {
+	// Fast single-allocation key rename when only one usageMetadata exists
+	// (avoids 2 full-buffer sjson copies on multi-MB 4K image chunks).
+	if topUsage.Exists() != respUsage.Exists() {
 		key := topUsageKey
 		if respUsage.Exists() {
 			key = respUsageKey
 		}
-		if (key.Raw == string(geminiUsageMetaMarker) || key.Raw == string(geminiUsageMetaSnakeMarker)) &&
-			key.Index > 0 && key.Index+len(key.Raw) <= len(jsonBytes) {
-			oldKeyLen := len(key.Raw) - 2
-			const cpaKey = "cpaUsageMetadata"
+		if key.Raw == string(geminiUsageMetaMarker) && key.Index > 0 &&
+			key.Index+len(key.Raw) <= len(jsonBytes) {
 			keyPos := key.Index + 1 // Right after the selected key's opening quote.
-			out := make([]byte, 0, len(jsonBytes)+len(cpaKey)-oldKeyLen)
+			out := make([]byte, 0, len(jsonBytes)+3)
 			out = append(out, jsonBytes[:keyPos]...)
-			out = append(out, cpaKey...)
-			out = append(out, jsonBytes[keyPos+oldKeyLen:]...)
+			out = append(out, "cpaUsageMetadata"...)
+			out = append(out, jsonBytes[keyPos+len("usageMetadata"):]...)
 			return out, true
 		}
 	}
@@ -4359,22 +4182,12 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 	var changed bool
 	if topUsage.Exists() {
 		_ = doc.SetRaw("cpaUsageMetadata", topUsage.Raw)
-		if topHasCamel {
-			_ = doc.Delete("usageMetadata")
-		}
-		if topHasSnake {
-			_ = doc.Delete("usage_metadata")
-		}
+		_ = doc.Delete("usageMetadata")
 		changed = true
 	}
 	if respUsage.Exists() {
 		_ = doc.SetRaw("response.cpaUsageMetadata", respUsage.Raw)
-		if respHasCamel {
-			_ = doc.Delete("response.usageMetadata")
-		}
-		if respHasSnake {
-			_ = doc.Delete("response.usage_metadata")
-		}
+		_ = doc.Delete("response.usageMetadata")
 		changed = true
 	}
 	if !changed {
@@ -4384,35 +4197,30 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 }
 
 func hasUsageMetadata(jsonBytes []byte) bool {
-	if len(jsonBytes) == 0 ||
-		(!bytes.Contains(jsonBytes, geminiUsageMetaMarker) && !bytes.Contains(jsonBytes, geminiUsageMetaSnakeMarker)) ||
-		!ojson.ValidBytes(jsonBytes) {
+	if len(jsonBytes) == 0 || !ojson.ValidBytes(jsonBytes) {
 		return false
 	}
-	root := util.ParseGJSONBytesNoCopy(jsonBytes)
-	if !root.IsObject() {
-		return false
+	if ojson.GetBytesNoCopy(jsonBytes, "usageMetadata").Exists() {
+		return true
 	}
-	for _, path := range []string{"usageMetadata", "usage_metadata", "response.usageMetadata", "response.usage_metadata"} {
-		if root.Get(path).IsObject() {
-			return true
-		}
+	if ojson.GetBytesNoCopy(jsonBytes, "response.usageMetadata").Exists() {
+		return true
 	}
 	return false
 }
 
-var (
-	finishReasonMarker      = []byte(`"finishReason"`)
-	finishReasonSnakeMarker = []byte(`"finish_reason"`)
-)
+var finishReasonMarker = []byte(`"finishReason"`)
 
 func isStopChunkWithoutUsage(jsonBytes []byte) bool {
-	if len(jsonBytes) == 0 ||
-		(!bytes.Contains(jsonBytes, finishReasonMarker) && !bytes.Contains(jsonBytes, finishReasonSnakeMarker)) ||
-		!ojson.ValidBytes(jsonBytes) {
+	if len(jsonBytes) == 0 || !bytes.Contains(jsonBytes, finishReasonMarker) || bytes.Contains(jsonBytes, geminiUsageMetaMarker) || !ojson.ValidBytes(jsonBytes) {
 		return false
 	}
-	if !HasTerminalAntigravityFinishReason(jsonBytes) {
+	finishReason := ojson.GetBytesNoCopy(jsonBytes, "candidates.0.finishReason")
+	if !finishReason.Exists() {
+		finishReason = ojson.GetBytesNoCopy(jsonBytes, "response.candidates.0.finishReason")
+	}
+	trimmed := strings.TrimSpace(finishReason.String())
+	if !finishReason.Exists() || trimmed == "" {
 		return false
 	}
 	return !hasUsageMetadata(jsonBytes)

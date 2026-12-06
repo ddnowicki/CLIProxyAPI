@@ -419,32 +419,14 @@ func proxyPoolScope(auth *cliproxyauth.Auth) string {
 	return proxyPoolAnonymousScope
 }
 
-var (
-	proxyPoolRefreshTokenKeys   = []string{"refresh_token", "refreshToken"}
-	proxyPoolAccessTokenKeys    = []string{"access_token", "accessToken"}
-	proxyPoolNestedTokenMapKeys = []string{"token", "Token", "siwc"}
-)
-
-// AuthMetadataRefreshToken returns the first non-empty refresh token found in
-// top-level snake_case/camelCase keys or supported nested token maps.
-func AuthMetadataRefreshToken(metadata map[string]any) string {
-	return authMetadataTokenSecret(metadata, proxyPoolRefreshTokenKeys...)
-}
-
-// AuthMetadataAccessToken returns the first non-empty access token found in
-// top-level snake_case/camelCase keys or supported nested token maps.
-func AuthMetadataAccessToken(metadata map[string]any) string {
-	return authMetadataTokenSecret(metadata, proxyPoolAccessTokenKeys...)
-}
-
 func proxyPoolCredentialSecretScope(auth *cliproxyauth.Auth) string {
 	if auth == nil {
 		return ""
 	}
-	if refresh := AuthMetadataRefreshToken(auth.Metadata); refresh != "" {
+	if refresh := authMetadataString(auth.Metadata, "refresh_token"); refresh != "" {
 		return proxyPoolSecretScope("refresh:", refresh)
 	}
-	if access := AuthMetadataAccessToken(auth.Metadata); access != "" {
+	if access := authMetadataString(auth.Metadata, "access_token"); access != "" {
 		return proxyPoolSecretScope("token:", access)
 	}
 	if auth.Attributes != nil {
@@ -462,43 +444,6 @@ func proxyPoolSecretScope(prefix, secret string) string {
 	return prefix + hex.EncodeToString(digest[:8])
 }
 
-func authMetadataTokenSecret(metadata map[string]any, keys ...string) string {
-	if len(metadata) == 0 {
-		return ""
-	}
-	if value := authMetadataFirstString(metadata, keys...); value != "" {
-		return value
-	}
-	for _, nestedKey := range proxyPoolNestedTokenMapKeys {
-		rawNested, ok := metadata[nestedKey]
-		if !ok || rawNested == nil {
-			continue
-		}
-		switch nested := rawNested.(type) {
-		case map[string]any:
-			if value := authMetadataFirstString(nested, keys...); value != "" {
-				return value
-			}
-		case map[string]string:
-			for _, key := range keys {
-				if value := strings.TrimSpace(nested[key]); value != "" {
-					return value
-				}
-			}
-		}
-	}
-	return ""
-}
-
-func authMetadataFirstString(metadata map[string]any, keys ...string) string {
-	for _, key := range keys {
-		if value := authMetadataString(metadata, key); value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
 func authMetadataString(metadata map[string]any, key string) string {
 	if metadata == nil {
 		return ""
@@ -507,14 +452,8 @@ func authMetadataString(metadata map[string]any, key string) string {
 	if !ok {
 		return ""
 	}
-	switch typed := value.(type) {
-	case string:
-		return strings.TrimSpace(typed)
-	case []byte:
-		return strings.TrimSpace(string(typed))
-	default:
-		return ""
-	}
+	text, _ := value.(string)
+	return strings.TrimSpace(text)
 }
 
 // unpooledTransport constructs a one-off transport for an opted-in credential that

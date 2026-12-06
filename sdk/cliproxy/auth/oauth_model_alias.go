@@ -8,10 +8,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 )
 
-const (
-	oauthModelAliasesAttributeKey       = "model_aliases"
-	pluginOAuthModelAliasesAttributeKey = "plugin_model_aliases"
-)
+const oauthModelAliasesAttributeKey = "model_aliases"
 
 type modelAliasEntry interface {
 	GetName() string
@@ -347,24 +344,12 @@ func authAttributes(auth *Auth) map[string]string {
 }
 
 // SetOAuthModelAliasesAttribute stores sanitized per-auth OAuth model aliases on an auth entry.
-// When the sanitized alias list is empty, any existing model_aliases attribute is deleted.
 func SetOAuthModelAliasesAttribute(auth *Auth, aliases []internalconfig.OAuthModelAlias) {
-	setOAuthModelAliasesAttribute(auth, oauthModelAliasesAttributeKey, aliases)
-}
-
-// SetPluginOAuthModelAliasesAttribute records sanitized plugin-provided default model aliases
-// on an auth entry so clearing file-level overrides can restore them without re-parsing.
-func SetPluginOAuthModelAliasesAttribute(auth *Auth, aliases []internalconfig.OAuthModelAlias) {
-	setOAuthModelAliasesAttribute(auth, pluginOAuthModelAliasesAttributeKey, aliases)
-}
-
-func setOAuthModelAliasesAttribute(auth *Auth, key string, aliases []internalconfig.OAuthModelAlias) {
 	if auth == nil {
 		return
 	}
 	aliases = sanitizeOAuthModelAliases(aliases)
 	if len(aliases) == 0 {
-		delete(auth.Attributes, key)
 		return
 	}
 	data, errMarshal := json.Marshal(aliases)
@@ -374,25 +359,15 @@ func setOAuthModelAliasesAttribute(auth *Auth, key string, aliases []internalcon
 	if auth.Attributes == nil {
 		auth.Attributes = make(map[string]string)
 	}
-	auth.Attributes[key] = string(data)
+	auth.Attributes[oauthModelAliasesAttributeKey] = string(data)
 }
 
 // OAuthModelAliasesFromAttributes returns sanitized per-auth OAuth model aliases from auth attributes.
 func OAuthModelAliasesFromAttributes(attributes map[string]string) []internalconfig.OAuthModelAlias {
-	return oauthModelAliasesFromAttributes(attributes, oauthModelAliasesAttributeKey)
-}
-
-// PluginOAuthModelAliasesFromAttributes returns sanitized plugin-provided default model aliases
-// captured on auth attributes during plugin auth synthesis or save.
-func PluginOAuthModelAliasesFromAttributes(attributes map[string]string) []internalconfig.OAuthModelAlias {
-	return oauthModelAliasesFromAttributes(attributes, pluginOAuthModelAliasesAttributeKey)
-}
-
-func oauthModelAliasesFromAttributes(attributes map[string]string, key string) []internalconfig.OAuthModelAlias {
 	if len(attributes) == 0 {
 		return nil
 	}
-	raw := strings.TrimSpace(attributes[key])
+	raw := strings.TrimSpace(attributes[oauthModelAliasesAttributeKey])
 	if raw == "" {
 		return nil
 	}

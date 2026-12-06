@@ -133,7 +133,6 @@ func TestAntigravityCachedHints_HonorsPerAuthUserAgentRouteFingerprint(t *testin
 			updatedAt:        baseTime.Add(-5 * time.Minute),
 			expiresAt:        baseTime.Add(antigravityCapabilityCacheTTL - 5*time.Minute),
 			routeFingerprint: sdkauth.AntigravityCapabilityRouteFingerprint("", "custom-ua/1.0"),
-			grantFingerprint: coreauth.AntigravityAuthGrantFingerprint(auth),
 		},
 	)
 
@@ -408,10 +407,11 @@ func TestAntigravityApplyModelHints_RejectsConcurrentMetadataRouteChange(t *test
 			},
 		},
 		{
-			name:   "AdminBaseURL",
-			mutate: func(a *coreauth.Auth) { a.Attributes["base_url"] = "http://127.0.0.1:2" },
+			name:   "MetadataBaseURL",
+			mutate: func(a *coreauth.Auth) { a.Metadata["base_url"] = "http://127.0.0.1:2" },
 			match: func(a *coreauth.Auth) bool {
-				return a.Attributes["base_url"] == "http://127.0.0.1:2"
+				baseURL, _ := a.Metadata["base_url"].(string)
+				return baseURL == "http://127.0.0.1:2"
 			},
 		},
 		{
@@ -456,6 +456,10 @@ func TestAntigravityApplyModelHints_RejectsConcurrentMetadataRouteChange(t *test
 					authID := "route-change-" + mode.name + "-" + mut.name
 					initial := antigravityTestAuth(authID, "http://127.0.0.1:1")
 					initial.Metadata["user_agent"] = "meta-ua/1.0"
+					if mut.name == "MetadataBaseURL" {
+						delete(initial.Attributes, "base_url")
+						initial.Metadata["base_url"] = "http://127.0.0.1:1"
+					}
 					auth, errRegister := manager.Register(t.Context(), initial)
 					if errRegister != nil {
 						t.Fatal(errRegister)

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -63,22 +62,28 @@ func TestAntigravityDynamicRegistrationLifecycle(t *testing.T) {
 	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(auth.ID) })
 	svc.registerModelsForAuth(t.Context(), auth)
 	svc.WaitAntigravityProbes()
-	assertModels := func(want ...string) {
+	assertModels := func(want bool) {
 		t.Helper()
 		models := GlobalModelRegistry().GetModelsForClient(auth.ID)
-		if len(models) != len(want) {
-			t.Fatalf("registered models = %v, want %v", models, want)
+		if !want {
+			if len(models) != 0 {
+				t.Fatalf("expected empty catalog: %v", models)
+			}
+			return
+		}
+		if len(models) != 2 {
+			t.Fatalf("expected alias and prefixed alias, got %v", models)
 		}
 		for _, m := range models {
-			if !slices.Contains(want, m.ID) {
+			if m.ID != "my-model" && m.ID != "tenant/my-model" {
 				t.Fatalf("unentitled model %s", m.ID)
 			}
-			if (m.ID == "my-model" || m.ID == "tenant/my-model") && (m.ContextLength <= 1 || !m.SupportsWebSearch) {
+			if m.ContextLength <= 1 || !m.SupportsWebSearch {
 				t.Fatalf("lost static info or fetched capability: %+v", m)
 			}
 		}
 	}
-	assertModels("my-model", "tenant/my-model", "not-in-static", "tenant/not-in-static")
+	assertModels(true)
 	svc.refreshAntigravityModels(t.Context())
 	svc.WaitAntigravityProbes()
 	if calls.Load() != 1 {
@@ -95,17 +100,17 @@ func TestAntigravityDynamicRegistrationLifecycle(t *testing.T) {
 	}
 	// Errors preserve the last successful account catalog.
 	expire()
-	status.Store(503)
+	status.Store(403)
 	svc.refreshAntigravityModels(t.Context())
 	svc.WaitAntigravityProbes()
-	assertModels("my-model", "tenant/my-model", "not-in-static", "tenant/not-in-static")
+	assertModels(true)
 	// A successful empty catalog revokes all registrations, without disabling the auth.
 	expire()
 	status.Store(200)
 	response.Store(map[string]any{"models": map[string]any{}})
 	svc.refreshAntigravityModels(t.Context())
 	svc.WaitAntigravityProbes()
-	assertModels()
+	assertModels(false)
 	current, _ := manager.GetByID(auth.ID)
 	if current.Disabled {
 		t.Fatal("empty catalog disabled credential")
@@ -113,12 +118,12 @@ func TestAntigravityDynamicRegistrationLifecycle(t *testing.T) {
 	// Registration from cache must not temporarily restore static-only models.
 	svc.registerModelsForAuth(t.Context(), current)
 	svc.WaitAntigravityProbes()
-	assertModels()
+	assertModels(false)
 	expire()
 	response.Store(map[string]any{"models": map[string]any{allowed: map[string]any{}}, "webSearchModelIds": []string{allowed}})
 	svc.refreshAntigravityModels(t.Context())
 	svc.WaitAntigravityProbes()
-	assertModels("my-model", "tenant/my-model")
+	assertModels(true)
 	if len(registry.GetAntigravityModels()) < 3 {
 		t.Fatal("static catalog mutated")
 	}
@@ -220,7 +225,7 @@ func TestAntigravityDynamicRegistrationDropsStaleFullCatalog(t *testing.T) {
 	}
 }
 
-func TestAntigravityRestartRejectsExpiredCatalogEvenWhenProbeFails(t *testing.T) {
+func TestAntigravityRestartSeedsPersistedHintsBeforeProbeAndAcrossProbeFailure(t *testing.T) {
 	resetAntigravityCapabilityCache()
 	t.Cleanup(resetAntigravityCapabilityCache)
 
@@ -252,7 +257,6 @@ func TestAntigravityRestartRejectsExpiredCatalogEvenWhenProbeFails(t *testing.T)
 		_, _ = w.Write([]byte(`{"models":{"gemini-3-flash":{},"gemini-3.1-flash-lite":{}},"webSearchModelIds":["gemini-3-flash"]}`))
 	}))
 	defer server.Close()
-	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", server.URL)
 	defer unblockProbe()
 
 	authDir := t.TempDir()
@@ -274,6 +278,7 @@ func TestAntigravityRestartRejectsExpiredCatalogEvenWhenProbeFails(t *testing.T)
 			"type":         "antigravity",
 			"access_token": "token-restart",
 			"project_id":   "project-restart",
+			"base_url":     server.URL,
 		},
 	}
 	auth, errRegister := manager.Register(t.Context(), auth)
@@ -309,14 +314,27 @@ func TestAntigravityRestartRejectsExpiredCatalogEvenWhenProbeFails(t *testing.T)
 	restartedSvc.registerModelsForAuth(t.Context(), loadedAuth)
 	<-probeStarted
 
-	// Expired persisted authorization cannot make the account routable on startup.
-	if GlobalModelRegistry().ClientSupportsModel(loadedAuth.ID, "gemini-3-flash") {
-		t.Fatal("expired catalog was registered before startup probe answered")
+	// Before the startup probe answers, persisted hints must make the account routable immediately.
+	models := GlobalModelRegistry().GetModelsForClient(loadedAuth.ID)
+	if len(models) != 2 || !GlobalModelRegistry().ClientSupportsModel(loadedAuth.ID, "gemini-3-flash") {
+		t.Fatalf("expected persisted models to be registered before startup probe answers, got %v", models)
 	}
+	var flashModel *ModelInfo
+	for _, m := range models {
+		if m != nil && m.ID == "gemini-3-flash" {
+			flashModel = m
+			break
+		}
+	}
+	if flashModel == nil || !flashModel.SupportsWebSearch {
+		t.Fatalf("expected gemini-3-flash web search capability to be restored before probe answers, got %+v", flashModel)
+	}
+
+	// When the startup probe fails with a transient error, the account must stay routable.
 	unblockProbe()
 	restartedSvc.WaitAntigravityProbes()
-	if GlobalModelRegistry().ClientSupportsModel(loadedAuth.ID, "gemini-3-flash") {
-		t.Fatal("failed startup probe restored an expired catalog")
+	if !GlobalModelRegistry().ClientSupportsModel(loadedAuth.ID, "gemini-3-flash") {
+		t.Fatal("failed startup probe made previously routable account unroutable")
 	}
 
 	// Changing project_id or base_url on a cold cache must not reuse hints from the old route.
@@ -328,7 +346,7 @@ func TestAntigravityRestartRejectsExpiredCatalogEvenWhenProbeFails(t *testing.T)
 		t.Fatalf("expected project change to ignore persisted hints, got %v", hints)
 	}
 	changedEndpointAuth := loadedAuth.Clone()
-	changedEndpointAuth.Attributes["base_url"] = "https://different-endpoint.invalid"
+	changedEndpointAuth.Metadata["base_url"] = "https://different-endpoint.invalid"
 	if hints := restartedSvc.cachedAntigravityHints(changedEndpointAuth); hints.ModelIDs != nil {
 		t.Fatalf("expected endpoint change to ignore persisted hints, got %v", hints)
 	}
@@ -352,7 +370,6 @@ func TestAntigravityRestartReusesFreshPersistedHintsWithoutImmediateProbe(t *tes
 		_, _ = w.Write([]byte(`{"models":{"gemini-3-flash":{},"gemini-3.1-flash-lite":{}},"webSearchModelIds":["gemini-3-flash"]}`))
 	}))
 	defer server.Close()
-	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", server.URL)
 
 	authDir := t.TempDir()
 	store := sdkAuth.NewFileTokenStore()
@@ -373,6 +390,7 @@ func TestAntigravityRestartReusesFreshPersistedHintsWithoutImmediateProbe(t *tes
 			"type":         "antigravity",
 			"access_token": "token-fresh-restart",
 			"project_id":   "project-fresh-restart",
+			"base_url":     server.URL,
 		},
 	}
 	auth, errRegister := manager.Register(t.Context(), auth)
@@ -441,37 +459,6 @@ func TestAntigravityRestartReusesFreshPersistedHintsWithoutImmediateProbe(t *tes
 	}
 }
 
-func TestAntigravityRestartRefreshesCatalogMissingDynamicDescriptors(t *testing.T) {
-	resetAntigravityCapabilityCache()
-	t.Cleanup(resetAntigravityCapabilityCache)
-	const dynamicID = "restart-dynamic-model"
-	const project = "project-restart-dynamic"
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		_, _ = w.Write([]byte(`{"models":{"restart-dynamic-model":{"displayName":"Dynamic Model","maxTokens":4096}}}`))
-	}))
-	defer server.Close()
-	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", server.URL)
-	cfg := &config.Config{}
-	cfg.Antigravity.AICodeEndpointMode = "v1internal"
-	svc := &Service{cfg: cfg}
-	auth := &coreauth.Auth{ID: t.Name(), Provider: "antigravity", Metadata: map[string]any{
-		"access_token": "fixture-token", "refresh_token": "fixture-grant", "project_id": project,
-	}}
-	now := antigravityNowFunc()
-	endpoint := effectiveAntigravityV1InternalEndpoint(auth)
-	route := antigravityCapabilityRouteFingerprintWithAICode(auth, antigravityModelFetchProxyURLWithConfig(auth, cfg), resolveAntigravityModelUserAgent(auth), cfg.Antigravity.AICodeEndpointMode)
-	auth.Metadata[antigravityPersistedHintsMetaKey] = buildPersistedAntigravityCapabilityHintsValue(project, endpoint, antigravityModelCapabilityHints{
-		ModelIDs: map[string]struct{}{dynamicID: {}}, routeFingerprint: route, grantFingerprint: coreauth.AntigravityAuthGrantFingerprint(auth),
-		updatedAt: now.Add(-time.Minute), expiresAt: now.Add(time.Hour),
-	})
-	hints := svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), auth)
-	if calls.Load() != 1 || hints.catalogModels[dynamicID].InputTokenLimit != 4096 {
-		t.Fatalf("fresh persisted IDs suppressed descriptor discovery: calls=%d descriptors=%+v", calls.Load(), hints.catalogModels)
-	}
-}
-
 func TestAntigravityRegistrationEpochAdvanceReusesFreshPersistedHints(t *testing.T) {
 	resetAntigravityCapabilityCache()
 	t.Cleanup(resetAntigravityCapabilityCache)
@@ -490,7 +477,6 @@ func TestAntigravityRegistrationEpochAdvanceReusesFreshPersistedHints(t *testing
 		_, _ = w.Write([]byte(`{"models":{"gemini-3-flash":{}}}`))
 	}))
 	defer server.Close()
-	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", server.URL)
 
 	authDir := t.TempDir()
 	store := sdkAuth.NewFileTokenStore()
@@ -511,6 +497,7 @@ func TestAntigravityRegistrationEpochAdvanceReusesFreshPersistedHints(t *testing
 			"type":         "antigravity",
 			"access_token": "token-epoch",
 			"project_id":   "project-epoch",
+			"base_url":     server.URL,
 		},
 	}
 	auth, errRegister := manager.Register(t.Context(), auth)
@@ -597,7 +584,7 @@ func TestAntigravitySeededPersistedHintsClampsExpiryAndHandlesLegacyMetadata(t *
 			wantCalls: 0,
 		},
 		{
-			name: "legacy persisted metadata without timestamps cannot authorize models",
+			name: "legacy persisted metadata without timestamps seeds stale fallback and probes once",
 			persisted: map[string]any{
 				"project_id": "project-clamp",
 				"endpoint":   "https://clamp.invalid",
@@ -626,22 +613,21 @@ func TestAntigravitySeededPersistedHintsClampsExpiryAndHandlesLegacyMetadata(t *
 			defer server.Close()
 
 			tc.persisted["endpoint"] = server.URL
-			tc.persisted["grant_fingerprint"] = coreauth.AntigravityCredentialGrantFingerprint("", "token-clamp")
 			svc := &Service{cfg: &config.Config{}}
 			auth := &coreauth.Auth{
-				ID:         "antigravity-clamp.json",
-				Provider:   "antigravity",
-				Attributes: map[string]string{"base_url": server.URL},
+				ID:       "antigravity-clamp.json",
+				Provider: "antigravity",
 				Metadata: map[string]any{
 					"access_token":                   "token-clamp",
 					"project_id":                     "project-clamp",
+					"base_url":                       server.URL,
 					antigravityPersistedHintsMetaKey: tc.persisted,
 				},
 			}
 
 			seededHints := svc.cachedAntigravityHints(auth)
-			if _, seeded := seededHints.ModelIDs["gemini-3-flash"]; seeded != (tc.wantCalls == 0) {
-				t.Fatalf("unexpected pre-probe catalog: %+v", seededHints)
+			if _, ok := seededHints.ModelIDs["gemini-3-flash"]; !ok {
+				t.Fatalf("seeded hints missing gemini-3-flash: %+v", seededHints)
 			}
 			key := svc.antigravityCapabilityKey(auth)
 			antigravityCapabilityMu.RLock()
@@ -651,10 +637,7 @@ func TestAntigravitySeededPersistedHintsClampsExpiryAndHandlesLegacyMetadata(t *
 				t.Fatalf("seeded entry.expiresAt = %v, want %v", entry.expiresAt, tc.wantExp)
 			}
 
-			verified := svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), auth)
-			if _, ok := verified.ModelIDs["gemini-3-flash"]; !ok {
-				t.Fatal("expected the authorized probe or fresh cache to supply gemini-3-flash")
-			}
+			svc.fetchAntigravityModelCapabilityHintsForAuth(t.Context(), auth)
 			if calls.Load() != tc.wantCalls {
 				t.Fatalf("fetch calls = %d, want %d", calls.Load(), tc.wantCalls)
 			}
@@ -662,8 +645,7 @@ func TestAntigravitySeededPersistedHintsClampsExpiryAndHandlesLegacyMetadata(t *
 	}
 }
 
-func TestAntigravityProxyChangeReprobesWithoutRestoringAnotherRoute(t *testing.T) {
-	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", "http://127.0.0.1:1")
+func TestAntigravityProxyChangeReprobesAndKeepsPersistedFallback(t *testing.T) {
 	resetAntigravityCapabilityCache()
 	t.Cleanup(resetAntigravityCapabilityCache)
 
@@ -715,6 +697,7 @@ func TestAntigravityProxyChangeReprobesWithoutRestoringAnotherRoute(t *testing.T
 			"type":         "antigravity",
 			"access_token": "token-proxy-switch",
 			"project_id":   "project-proxy-switch",
+			"base_url":     "http://upstream.invalid",
 		},
 	}
 	auth, errRegister := manager.Register(t.Context(), auth)
@@ -734,7 +717,7 @@ func TestAntigravityProxyChangeReprobesWithoutRestoringAnotherRoute(t *testing.T
 	}
 
 	// Switching proxy to proxy B within TTL must NOT treat proxy A's persisted hints as fresh.
-	// A transient failure on proxy B cannot restore proxy A's catalog.
+	// When proxy B fails transiently, proxy A's persisted catalog remains available as stale fallback.
 	nowUnix.Store(baseTime.Add(5 * time.Minute).UnixNano())
 	updatedAuth, ok := manager.GetByID(auth.ID)
 	if !ok || updatedAuth == nil {
@@ -752,8 +735,8 @@ func TestAntigravityProxyChangeReprobesWithoutRestoringAnotherRoute(t *testing.T
 	if callsB.Load() != 1 {
 		t.Fatalf("proxy switch to proxy B did not probe new route: proxyA=%d proxyB=%d", callsA.Load(), callsB.Load())
 	}
-	if GlobalModelRegistry().ClientSupportsModel(updatedAuth.ID, "gemini-3-flash") {
-		t.Fatal("failed proxy B probe restored a different route's catalog")
+	if !GlobalModelRegistry().ClientSupportsModel(updatedAuth.ID, "gemini-3-flash") {
+		t.Fatal("failed proxy B probe discarded stale persisted fallback")
 	}
 	keyB := svc.antigravityCapabilityKey(updatedAuth)
 	antigravityCapabilityMu.RLock()
@@ -815,7 +798,6 @@ func TestAntigravityAuthUpdateWithSkipPersistStillPersistsHintsAcrossRestart(t *
 		_, _ = w.Write([]byte(`{"models":{"gemini-3-flash":{}}}`))
 	}))
 	defer server.Close()
-	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", server.URL)
 
 	authDir := t.TempDir()
 	authPath := filepath.Join(authDir, "antigravity-watcher.json")
@@ -833,7 +815,6 @@ func TestAntigravityAuthUpdateWithSkipPersistStillPersistsHintsAcrossRestart(t *
 		FileName: "antigravity-watcher.json",
 		Provider: "antigravity",
 		Attributes: map[string]string{
-			"base_url":                      server.URL,
 			coreauth.AttributePath:          authPath,
 			coreauth.AttributeSource:        authPath,
 			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
@@ -842,6 +823,7 @@ func TestAntigravityAuthUpdateWithSkipPersistStillPersistsHintsAcrossRestart(t *
 			"type":         "antigravity",
 			"access_token": "token-watcher",
 			"project_id":   "project-watcher",
+			"base_url":     server.URL,
 		},
 	}
 	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(auth.ID) })
@@ -961,7 +943,6 @@ func TestAntigravityPersistedHintsFencesStaleRevision(t *testing.T) {
 		releaseSave:    make(chan struct{}),
 	}
 
-	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", "https://daily.invalid")
 	manager := coreauth.NewManager(store, nil, nil)
 	svc := &Service{cfg: &config.Config{AuthDir: authDir}, coreManager: manager}
 	auth := &coreauth.Auth{
@@ -977,6 +958,7 @@ func TestAntigravityPersistedHintsFencesStaleRevision(t *testing.T) {
 			"type":         "antigravity",
 			"access_token": "token-fence-persist",
 			"project_id":   "project-fence-persist",
+			"base_url":     "https://daily.invalid",
 		},
 	}
 	auth, errRegister := manager.Register(t.Context(), auth)
@@ -986,15 +968,13 @@ func TestAntigravityPersistedHintsFencesStaleRevision(t *testing.T) {
 	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(auth.ID) })
 
 	key := svc.antigravityCapabilityKey(auth)
-	verifiedAt := antigravityNowFunc()
-	route := sdkAuth.AntigravityCapabilityRouteFingerprint("", antigravityModelUserAgent())
 	oldHints := antigravityModelCapabilityHints{
 		ModelIDs: map[string]struct{}{"gemini-3-flash": {}},
-		revision: 1, updatedAt: verifiedAt, expiresAt: verifiedAt.Add(antigravityCapabilityCacheTTL), routeFingerprint: route,
+		revision: 1,
 	}
 	newHints := antigravityModelCapabilityHints{
 		ModelIDs: map[string]struct{}{"gemini-3.1-flash-lite": {}},
-		revision: 2, updatedAt: verifiedAt, expiresAt: verifiedAt.Add(antigravityCapabilityCacheTTL), routeFingerprint: route,
+		revision: 2,
 	}
 
 	// Revision 1 starts persisting first and blocks inside Store.Save.
@@ -1051,7 +1031,6 @@ func TestAntigravityPersistedHintsRetriesAfterTransientStoreFailure(t *testing.T
 		_, _ = w.Write([]byte(`{"models":{"gemini-3-flash":{}}}`))
 	}))
 	defer server.Close()
-	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", server.URL)
 
 	authDir := t.TempDir()
 	baseStore := sdkAuth.NewFileTokenStore()
@@ -1065,7 +1044,6 @@ func TestAntigravityPersistedHintsRetriesAfterTransientStoreFailure(t *testing.T
 		FileName: "antigravity-retry-persist.json",
 		Provider: "antigravity",
 		Attributes: map[string]string{
-			"base_url":                      server.URL,
 			coreauth.AttributePath:          filepath.Join(authDir, "antigravity-retry-persist.json"),
 			coreauth.AttributeSource:        filepath.Join(authDir, "antigravity-retry-persist.json"),
 			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
@@ -1074,6 +1052,7 @@ func TestAntigravityPersistedHintsRetriesAfterTransientStoreFailure(t *testing.T
 			"type":         "antigravity",
 			"access_token": "token-retry-persist",
 			"project_id":   "project-retry-persist",
+			"base_url":     server.URL,
 		},
 	}
 	auth, errRegister := manager.Register(t.Context(), auth)
@@ -1163,7 +1142,6 @@ func TestAntigravityBlockedHintPersistenceDoesNotBlockPublicationOrOtherAccounts
 		FileName: "antigravity-slow-save-a.json",
 		Provider: "antigravity",
 		Attributes: map[string]string{
-			"base_url":                      server.URL,
 			coreauth.AttributePath:          filepath.Join(authDir, "antigravity-slow-save-a.json"),
 			coreauth.AttributeSource:        filepath.Join(authDir, "antigravity-slow-save-a.json"),
 			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
@@ -1172,6 +1150,7 @@ func TestAntigravityBlockedHintPersistenceDoesNotBlockPublicationOrOtherAccounts
 			"type":         "antigravity",
 			"access_token": "token-slow-a",
 			"project_id":   "project-slow-a",
+			"base_url":     server.URL,
 		},
 	}
 	authB := &coreauth.Auth{
@@ -1179,7 +1158,6 @@ func TestAntigravityBlockedHintPersistenceDoesNotBlockPublicationOrOtherAccounts
 		FileName: "antigravity-slow-save-b.json",
 		Provider: "antigravity",
 		Attributes: map[string]string{
-			"base_url":                      server.URL,
 			coreauth.AttributePath:          filepath.Join(authDir, "antigravity-slow-save-b.json"),
 			coreauth.AttributeSource:        filepath.Join(authDir, "antigravity-slow-save-b.json"),
 			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
@@ -1188,6 +1166,7 @@ func TestAntigravityBlockedHintPersistenceDoesNotBlockPublicationOrOtherAccounts
 			"type":         "antigravity",
 			"access_token": "token-slow-b",
 			"project_id":   "project-slow-b",
+			"base_url":     server.URL,
 		},
 	}
 	authA, _ = manager.Register(t.Context(), authA)
@@ -1345,7 +1324,6 @@ func TestAntigravityConcurrentAuthUpdatePreservesBothNewTokenAndPersistedHints(t
 		_, _ = w.Write([]byte(`{"models":{"gemini-3-flash":{}}}`))
 	}))
 	defer server.Close()
-	t.Setenv("ANTIGRAVITY_MODEL_ENDPOINT_URL", server.URL)
 
 	authDir := t.TempDir()
 	baseStore := sdkAuth.NewFileTokenStore()
@@ -1363,16 +1341,15 @@ func TestAntigravityConcurrentAuthUpdatePreservesBothNewTokenAndPersistedHints(t
 		FileName: "antigravity-concurrent-update.json",
 		Provider: "antigravity",
 		Attributes: map[string]string{
-			"base_url":                      server.URL,
 			coreauth.AttributePath:          filepath.Join(authDir, "antigravity-concurrent-update.json"),
 			coreauth.AttributeSource:        filepath.Join(authDir, "antigravity-concurrent-update.json"),
 			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
 		},
 		Metadata: map[string]any{
-			"type":          "antigravity",
-			"access_token":  "initial-token",
-			"refresh_token": "refresh-concurrent",
-			"project_id":    "project-concurrent",
+			"type":         "antigravity",
+			"access_token": "initial-token",
+			"project_id":   "project-concurrent",
+			"base_url":     server.URL,
 		},
 	}
 	auth, errRegister := manager.Register(t.Context(), auth)
@@ -1395,11 +1372,9 @@ func TestAntigravityConcurrentAuthUpdatePreservesBothNewTokenAndPersistedHints(t
 	<-store.firstSaveIn
 
 	key := svc.antigravityCapabilityKey(auth)
-	verifiedAt := antigravityNowFunc()
-	route := sdkAuth.AntigravityCapabilityRouteFingerprint("", antigravityModelUserAgent())
 	hints := antigravityModelCapabilityHints{
 		ModelIDs: map[string]struct{}{"gemini-3-flash": {}},
-		revision: 1, updatedAt: verifiedAt, expiresAt: verifiedAt.Add(antigravityCapabilityCacheTTL), routeFingerprint: route,
+		revision: 1,
 	}
 	antigravityCapabilityMu.Lock()
 	antigravityCapabilityCache[key] = antigravityCapabilityCacheEntry{
@@ -1436,7 +1411,7 @@ func TestAntigravityConcurrentAuthUpdatePreservesBothNewTokenAndPersistedHints(t
 			"gemini-3-flash":        {},
 			"gemini-3.1-flash-lite": {},
 		},
-		revision: 2, updatedAt: verifiedAt, expiresAt: verifiedAt.Add(antigravityCapabilityCacheTTL), routeFingerprint: route,
+		revision: 2,
 	}
 	antigravityCapabilityMu.Lock()
 	antigravityCapabilityCache[key] = antigravityCapabilityCacheEntry{

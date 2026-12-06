@@ -7,15 +7,10 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
-func shouldStripVertexToolCallIDs(sourceFormat string) bool {
-	trimmed := strings.TrimSpace(sourceFormat)
-	return strings.EqualFold(trimmed, "openai-response") || strings.EqualFold(trimmed, "openai")
-}
-
-// StripVertexOpenAIResponsesToolCallIDs removes OpenAI Responses and OpenAI Chat
-// Completions call IDs that Vertex rejects in Gemini functionCall/functionResponse payloads.
+// StripVertexOpenAIResponsesToolCallIDs removes OpenAI Responses call IDs that
+// Vertex rejects in Gemini functionCall/functionResponse payloads.
 func StripVertexOpenAIResponsesToolCallIDs(payload []byte, sourceFormat string) []byte {
-	if len(payload) == 0 || !shouldStripVertexToolCallIDs(sourceFormat) {
+	if len(payload) == 0 || !strings.EqualFold(strings.TrimSpace(sourceFormat), "openai-response") {
 		return payload
 	}
 	doc := ojson.NewDoc(payload)
@@ -25,11 +20,10 @@ func StripVertexOpenAIResponsesToolCallIDs(payload []byte, sourceFormat string) 
 	return doc.Bytes()
 }
 
-// StripVertexOpenAIResponsesToolCallIDsDoc removes OpenAI Responses and OpenAI Chat
-// Completions call IDs that Vertex rejects in Gemini functionCall/functionResponse
-// payloads in place on doc.
+// StripVertexOpenAIResponsesToolCallIDsDoc removes OpenAI Responses call IDs that
+// Vertex rejects in Gemini functionCall/functionResponse payloads in place on doc.
 func StripVertexOpenAIResponsesToolCallIDsDoc(doc *ojson.Doc, sourceFormat string) bool {
-	if doc == nil || doc.Len() == 0 || !shouldStripVertexToolCallIDs(sourceFormat) {
+	if doc == nil || doc.Len() == 0 || !strings.EqualFold(strings.TrimSpace(sourceFormat), "openai-response") {
 		return false
 	}
 

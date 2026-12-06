@@ -68,7 +68,7 @@ type codexFunctionCallStream struct {
 	CallID                    string
 	Name                      string
 	BlockIndex                int
-	Arguments                 strings.Builder
+	Arguments                 string
 	EmittedArgumentsLength    int
 	HasReceivedArgumentsDelta bool
 	EmitInitialEmptyDelta     bool
@@ -719,18 +719,16 @@ func updateCodexFunctionCallArguments(call *codexFunctionCallStream, arguments s
 		return
 	}
 	if delta {
-		_, _ = call.Arguments.WriteString(arguments)
+		call.Arguments += arguments
 		call.HasReceivedArgumentsDelta = true
 		return
 	}
 	if !call.HasReceivedArgumentsDelta {
-		call.Arguments.Reset()
-		_, _ = call.Arguments.WriteString(arguments)
+		call.Arguments = strings.Clone(arguments)
 		return
 	}
-	if strings.HasPrefix(arguments, call.Arguments.String()) {
-		call.Arguments.Reset()
-		_, _ = call.Arguments.WriteString(arguments)
+	if strings.HasPrefix(arguments, call.Arguments) {
+		call.Arguments = strings.Clone(arguments)
 	}
 }
 
@@ -759,13 +757,12 @@ func appendCodexFunctionCallBufferedArguments(output []byte, params *ConvertCode
 	if params == nil || call == nil || params.ActiveFunctionCall != call || !call.Started || call.Closed {
 		return output
 	}
-	if call.EmittedArgumentsLength >= call.Arguments.Len() {
+	if call.EmittedArgumentsLength >= len(call.Arguments) {
 		return output
 	}
 
-	accumulated := call.Arguments.String()
-	output = appendCodexFunctionCallArgumentDelta(output, accumulated[call.EmittedArgumentsLength:], call.BlockIndex)
-	call.EmittedArgumentsLength = len(accumulated)
+	output = appendCodexFunctionCallArgumentDelta(output, call.Arguments[call.EmittedArgumentsLength:], call.BlockIndex)
+	call.EmittedArgumentsLength = len(call.Arguments)
 	return output
 }
 

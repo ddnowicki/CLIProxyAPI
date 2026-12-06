@@ -29,31 +29,26 @@ func (j *FileRefreshJournal) path(key string) (string, error) {
 
 func (j *FileRefreshJournal) RefreshClaim(ctx context.Context, key string) (bool, error) {
 	if errContext := ctx.Err(); errContext != nil {
-		return false, &RefreshPreSendError{Stage: "claim", Cause: errContext}
+		return false, errContext
 	}
 	path, errPath := j.path(key)
 	if errPath != nil {
-		return false, &RefreshPreSendError{Stage: "claim", Cause: errPath}
+		return false, errPath
 	}
 	if errMkdir := os.MkdirAll(filepath.Dir(path), 0o700); errMkdir != nil {
-		return false, &RefreshPreSendError{Stage: "claim", Cause: errMkdir}
+		return false, errMkdir
 	}
 	if errMkdir := os.Mkdir(path, 0o700); errMkdir != nil {
 		if errors.Is(errMkdir, os.ErrExist) {
 			return false, nil
 		}
-		return false, classifyClaimMkdirError(errMkdir)
+		return false, errMkdir
 	}
 	if errSync := syncRefreshClaimDirectories(path); errSync != nil {
 		if errRemove := os.Remove(path); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
 			log.Warnf("remove unsynced refresh claim: %v", errRemove)
-			return false, errors.Join(errSync, errRemove)
 		}
-		if errParentSync := syncRefreshDirectory(filepath.Dir(path)); errParentSync != nil {
-			log.Warnf("sync parent after removing unsynced refresh claim: %v", errParentSync)
-			return false, errors.Join(errSync, errParentSync)
-		}
-		return false, &RefreshPreSendError{Stage: "claim", Cause: errSync}
+		return false, errSync
 	}
 	return true, nil
 }
@@ -153,23 +148,6 @@ func syncRefreshClaimDirectories(path string) error {
 		}
 		dir = parent
 	}
-}
-
-func classifyClaimMkdirError(err error) error {
-	if isDefiniteClaimMkdirPreSendError(err) {
-		return &RefreshPreSendError{Stage: "claim", Cause: err}
-	}
-	return err
-}
-
-func isDefiniteClaimMkdirPreSendError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrInvalid) {
-		return true
-	}
-	return isPlatformDefiniteClaimMkdirPreSendError(err)
 }
 
 func syncRefreshDirectory(path string) error {

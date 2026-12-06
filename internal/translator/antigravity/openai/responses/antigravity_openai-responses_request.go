@@ -39,9 +39,9 @@ func antigravitySupportsNativeResponsesWebSearch(model string, modelInfo *regist
 		if capabilities := localInfo.NativeCapabilities; capabilities != nil && capabilities.WebSearch != nil && !*capabilities.WebSearch {
 			return false
 		}
-		return localInfo.SupportsWebSearch || modelInfo != nil && modelInfo.SupportsWebSearch
+		return localInfo.SupportsWebSearch
 	}
-	return modelInfo != nil && modelInfo.SupportsWebSearch
+	return false
 }
 
 func shouldBuildAntigravityResponsesWebSearchRequest(model string, payload []byte, modelInfo *registry.ModelInfo) bool {
@@ -54,21 +54,15 @@ func shouldBuildAntigravityResponsesWebSearchRequest(model string, payload []byt
 func buildAntigravityResponsesWebSearchRequest(model string, payload []byte, stream bool) ([]byte, error) {
 	includedDomains := ExtractResponsesWebSearchAllowedDomains(util.ParseGJSONBytesNoCopy(payload))
 	rawJSON, errConvert := ConvertOpenAIResponsesRequestToGemini(model, payload, stream)
-	if errConvert != nil {
-		return rawJSON, errConvert
-	}
 	rawJSON = stripAntigravityServerSideToolInvocations(rawJSON)
 	rawJSON = rewriteOpenAIResponsesReasoningForAntigravityClaude(model, rawJSON)
-	out, errTranslate := ConvertGeminiRequestToAntigravity(model, rawJSON, stream)
-	if errTranslate != nil {
-		return out, errTranslate
-	}
+	out, _ := ConvertGeminiRequestToAntigravity(model, rawJSON, stream)
 	outDoc := ojson.NewDoc(out)
 	_ = outDoc.Set("requestType", "web_search")
 	ensureAntigravityResponsesWebSearchToolDoc(outDoc, out, includedDomains)
 	ensureAntigravityResponsesWebSearchSystemInstructionDoc(outDoc, out)
 	NormalizeAntigravityRequestDoc(outDoc)
-	return enableAntigravityResponsesThinkingSummary(payload, outDoc.Bytes()), nil
+	return enableAntigravityResponsesThinkingSummary(payload, outDoc.Bytes()), errConvert
 }
 
 func ensureAntigravityResponsesWebSearchToolDoc(doc *ojson.Doc, payload []byte, includedDomains []string) {
@@ -151,15 +145,9 @@ func ConvertOpenAIResponsesRequestEnvelopeToAntigravity(_ context.Context, req s
 	}
 	inputRawJSON := req.Body
 	req.Body, req.Err = ConvertOpenAIResponsesRequestToGemini(req.Model, req.Body, req.Stream)
-	if req.Err != nil {
-		return req
-	}
 	req.Body = stripAntigravityResponsesGoogleSearch(req.Body)
 	req.Body = rewriteOpenAIResponsesReasoningForAntigravityClaude(req.Model, req.Body)
-	req.Body, req.Err = ConvertGeminiRequestToAntigravity(req.Model, req.Body, req.Stream)
-	if req.Err != nil {
-		return req
-	}
+	req.Body, _ = ConvertGeminiRequestToAntigravity(req.Model, req.Body, req.Stream)
 	req.Body = stripAntigravityResponsesGoogleSearch(req.Body)
 	req.Body = enableAntigravityResponsesThinkingSummary(inputRawJSON, req.Body)
 	return req
@@ -371,7 +359,7 @@ func rewriteOpenAIResponsesReasoningForAntigravityClaude(modelName string, gemin
 	}
 
 	doc := ojson.NewDoc(geminiJSON)
-	if errSet := doc.SetRawBytes("contents", translatorcommon.JoinRawArray(translatorcommon.MergeAdjacentGeminiUserContents(rewrittenContents))); errSet != nil {
+	if errSet := doc.SetRawBytes("contents", translatorcommon.JoinRawArray(rewrittenContents)); errSet != nil {
 		log.WithError(errSet).Debug("antigravity responses translator: failed to update contents for Claude signature rewrite")
 		return geminiJSON
 	}

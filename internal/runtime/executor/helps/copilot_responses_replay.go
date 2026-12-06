@@ -2,6 +2,7 @@ package helps
 
 import (
 	"strings"
+	"sync/atomic"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
@@ -9,17 +10,17 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-type CopilotResponsesCapture struct {
-	DraftOutput ojson.Result // Unfiltered output bound to the tool-only public projection.
-	claude      bool
-	cache       *CopilotTurnLinks
-	prefix      uuid.UUID
-	CopilotResponsesOutput
+// Keep Responses item boundaries and opaque history server-side across lossy conversions.
+type copilotResponsesEntry struct {
+	output    string
+	wireKey   uuid.UUID // Independently verify call IDs/arguments on the translated Claude request.
+	ambiguous atomic.Bool
 }
 
-// CopilotResponsesOutput recovers complete output from bounded item.done
-// events when the terminal event omits the output array.
-type CopilotResponsesOutput struct {
+type CopilotResponsesCapture struct {
+	claude    bool
+	cache     *CopilotTurnLinks
+	prefix    uuid.UUID
 	done      map[int]string
 	size      int
 	itemCount int
@@ -66,7 +67,7 @@ func responsesAssistantKey(prefix uuid.UUID, items []ojson.Result, keepCallItems
 				}
 				content.WriteString(part.Get("text").String())
 			}
-		case "function_call", "custom_tool_call":
+		case "function_call":
 			calls = append(calls, item)
 		default:
 			return uuid.Nil, false
@@ -83,16 +84,7 @@ func responsesAssistantKey(prefix uuid.UUID, items []ojson.Result, keepCallItems
 			return uuid.Nil, false
 		}
 		seen[id] = true
-		args := call.Get("arguments").String()
-		if call.Get("type").String() == "custom_tool_call" {
-			input := call.Get("input")
-			if input.Type != ojson.String {
-				return uuid.Nil, false
-			}
-			key = uuid.NewSHA1(key, []byte("custom_tool_call"))
-			args = input.Raw
-		}
-		key = copilotCallDigest(key, id, call.Get("name").String(), args)
+		key = copilotCallDigest(key, id, call.Get("name").String(), call.Get("arguments").String())
 		if key == uuid.Nil {
 			return uuid.Nil, false
 		}
@@ -100,7 +92,7 @@ func responsesAssistantKey(prefix uuid.UUID, items []ojson.Result, keepCallItems
 	return key, private || keepCallItems && len(calls) > 0
 }
 
-func (c *CopilotResponsesOutput) Observe(event ojson.Result) ojson.Result {
+func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Result) {
 	var output ojson.Result
 	if index := event.Get("output_index"); index.Type == ojson.Number && index.Int() >= 0 && index.Int() < 128 {
 		c.itemCount = max(c.itemCount, int(index.Int())+1)
@@ -111,7 +103,7 @@ func (c *CopilotResponsesOutput) Observe(event ojson.Result) ojson.Result {
 	case "response.output_item.done":
 		index, item := event.Get("output_index"), event.Get("item")
 		if c.size > copilotReplayLimit {
-			return ojson.Result{}
+			return
 		}
 		i := int(index.Int())
 		c.size += len(item.Raw)
@@ -121,47 +113,33 @@ func (c *CopilotResponsesOutput) Observe(event ojson.Result) ojson.Result {
 		if index.Type != ojson.Number || i < 0 || i >= 128 || !item.IsObject() || c.done[i] != "" || c.size > copilotReplayLimit {
 			c.done = nil
 			c.size = copilotReplayLimit + 1
-			return ojson.Result{}
+			return
 		}
 		c.done[i] = strings.Clone(item.Raw)
-		return ojson.Result{}
+		return
 	case "response.completed", "response.incomplete":
 		output = event.Get("response.output")
 	case "":
 		output = event.Get("output")
 	default:
-		return ojson.Result{}
+		return
 	}
-	if output.Get("#").Int() < int64(c.itemCount) {
-		if len(c.done) != c.itemCount {
-			return ojson.Result{}
-		}
+	if output.Get("#").Int() == 0 && len(c.done) > 0 && len(c.done) == c.itemCount {
 		items := make([][]byte, len(c.done))
 		for i := range items {
 			if c.done[i] == "" {
-				return ojson.Result{}
+				return
 			}
 			items[i] = []byte(c.done[i])
 		}
 		output = ojson.ParseBytes(common.JoinRawArray(items))
 	}
 	if !output.IsArray() || len(output.Raw) > copilotReplayLimit {
-		return ojson.Result{}
-	}
-	return output
-}
-
-func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Result) {
-	output := c.CopilotResponsesOutput.Observe(event)
-	if !output.Exists() {
 		return
 	}
 	items := output.Array()
 	key, keepOutput := responsesAssistantKey(c.prefix, items, c.claude)
-	if c.DraftOutput.Exists() {
-		output, keepOutput = c.DraftOutput, true
-	}
-	var entry copilotReplayEntry
+	entry := &copilotResponsesEntry{}
 	if c.claude {
 		// Bind the original output to what this client actually received, including
 		// the order of summary/text/tool blocks. A partial stream is not an anchor.
@@ -170,9 +148,9 @@ func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Resul
 		}
 		// Two different upstream IDs can sanitize to the same visible ID. Index
 		// by the visible reply, not the original call: both siblings must collide.
-		entry.WireKey = key
+		entry.wireKey = key
 		key = copilotJSONDigest(c.prefix, visibleClaudeBlocks.Raw)
-		if entry.WireKey == uuid.Nil || event.Get("type").String() == "response.incomplete" || event.Get("status").String() == "incomplete" || event.Get("response.status").String() == "incomplete" {
+		if entry.wireKey == uuid.Nil || event.Get("type").String() == "response.incomplete" || event.Get("status").String() == "incomplete" || event.Get("response.status").String() == "incomplete" {
 			keepOutput = false
 		}
 	}
@@ -180,9 +158,12 @@ func (c *CopilotResponsesCapture) Observe(event, visibleClaudeBlocks ojson.Resul
 		return
 	}
 	if keepOutput {
-		entry.Output = strings.Clone(output.Raw)
+		entry.output = strings.Clone(output.Raw)
 	}
-	c.cache.rememberReplay(responsesReplay, entry, key)
+	old := c.cache.responses.GetOrAdd(key, func() *copilotResponsesEntry { return entry })
+	if old.output != entry.output || old.wireKey != entry.wireKey {
+		old.ambiguous.Store(true)
+	}
 }
 
 // For Messages, bind both the translated wire prefix and the inbound transcript.
@@ -199,12 +180,12 @@ func (c *CopilotTurnLinks) RestoreResponsesReplay(doc *ojson.Doc, authID string,
 	for i := 0; i < len(items); {
 		end := i + 1
 		item := items[i]
-		assistant := item.Get("role").String() == "assistant" || fusionToolBlock(item)
+		assistant := item.Get("role").String() == "assistant" || item.Get("type").String() == "function_call"
 		if isClaude && item.Get("type").String() == "reasoning" {
 			assistant = true
 		}
 		if assistant {
-			for end < len(items) && (fusionToolBlock(items[end]) || isClaude && (items[end].Get("role").String() == "assistant" || items[end].Get("type").String() == "reasoning")) {
+			for end < len(items) && (items[end].Get("type").String() == "function_call" || isClaude && (items[end].Get("role").String() == "assistant" || items[end].Get("type").String() == "reasoning")) {
 				end++
 			}
 		}
@@ -230,14 +211,14 @@ func (c *CopilotTurnLinks) RestoreResponsesReplay(doc *ojson.Doc, authID string,
 				}
 			}
 			if key != uuid.Nil {
-				if entry := c.lookupReplay(responsesReplay, key); entry.Output != "" && entry.WireKey == wireKey {
+				if entry, ok := c.responses.Get(key); ok && !entry.ambiguous.Load() && entry.output != "" && entry.wireKey == wireKey {
 					if rebuilt == nil {
 						rebuilt = make([][]byte, 0, len(items))
 						for _, prior := range items[:i] {
 							rebuilt = append(rebuilt, []byte(prior.Raw))
 						}
 					}
-					group = ojson.Parse(entry.Output).Array()
+					group = ojson.Parse(entry.output).Array()
 				}
 			}
 		}

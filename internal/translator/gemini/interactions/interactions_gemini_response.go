@@ -462,12 +462,7 @@ func interactionsFunctionResponseStepToGeminiPart(step ojson.Result) []byte {
 	if id := firstNonEmptyInteractionString(step.Get("call_id").String(), step.Get("id").String()); id != "" {
 		_ = partDoc.Set("functionResponse.id", id)
 	}
-	val := firstExistingInteractionResult(step, "result", "response")
-	if val.Type == ojson.String {
-		setInteractionsGeminiFunctionResponseDoc(partDoc, "functionResponse.response", val)
-	} else {
-		setGeminiFunctionResultContentDoc(partDoc, val)
-	}
+	setInteractionsGeminiFunctionResponseDoc(partDoc, "functionResponse.response", firstExistingInteractionResult(step, "result", "response"))
 	return partDoc.Bytes()
 }
 
@@ -574,14 +569,20 @@ func firstExistingInteractionResult(root ojson.Result, paths ...string) ojson.Re
 }
 
 func setInteractionsGeminiFunctionResponseDoc(doc *ojson.Doc, path string, value ojson.Result) {
+	if !value.Exists() {
+		_ = doc.SetRaw(path, `{}`)
+		return
+	}
 	if value.Type == ojson.String {
 		raw := strings.TrimSpace(value.String())
-		if raw != "" && ojson.Valid(raw) && ojson.Parse(raw).IsObject() {
+		if raw != "" && ojson.Valid(raw) {
 			translatorcommon.SetGeminiFunctionResponseRawDoc(doc, path, raw)
 			return
 		}
 	}
-	translatorcommon.SetGeminiFunctionResponseResultDoc(doc, path, value)
+	if value.Raw != "" {
+		translatorcommon.SetGeminiFunctionResponseResultDoc(doc, path, value)
+	}
 }
 
 func firstNonEmptyInteractionString(values ...string) string {

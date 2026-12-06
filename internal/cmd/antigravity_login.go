@@ -29,7 +29,7 @@ func DoAntigravityLogin(cfg *config.Config, options *LoginOptions) {
 		Prompt:       promptFn,
 	}
 
-	_, savedPath, err := manager.Login(context.Background(), "antigravity", cfg, authOpts)
+	record, savedPath, err := manager.Login(context.Background(), "antigravity", cfg, authOpts)
 	if err != nil {
 		log.Errorf("Antigravity authentication failed: %v", err)
 		return
@@ -37,6 +37,9 @@ func DoAntigravityLogin(cfg *config.Config, options *LoginOptions) {
 
 	if savedPath != "" {
 		fmt.Printf("Authentication saved to %s\n", savedPath)
+	}
+	if record != nil && record.Label != "" {
+		fmt.Printf("Authenticated as %s\n", record.Label)
 	}
 	fmt.Println("Antigravity authentication successful!")
 }

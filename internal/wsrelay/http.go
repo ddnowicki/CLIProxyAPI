@@ -20,13 +20,10 @@ type HTTPRequest struct {
 }
 
 // HTTPResponse captures the response relayed back from websocket clients.
-// StreamBody retains previously streamed chunk bytes when a terminal
-// MessageTypeHTTPResp arrives with its own non-empty Body (for example, an error payload).
 type HTTPResponse struct {
-	Status     int
-	Headers    http.Header
-	Body       []byte
-	StreamBody []byte
+	Status  int
+	Headers http.Header
+	Body    []byte
 }
 
 // StreamEvent represents a streaming response event from clients.
@@ -39,9 +36,6 @@ type StreamEvent struct {
 }
 
 // NonStream executes a non-streaming HTTP request using the websocket provider.
-// When an error occurs after streaming chunks have already been received, the
-// accumulated partial HTTPResponse is returned alongside the error so callers
-// can inspect already-delivered response metadata such as token usage.
 func (m *Manager) NonStream(ctx context.Context, provider string, req *HTTPRequest) (*HTTPResponse, error) {
 	if req == nil {
 		return nil, fmt.Errorf("wsrelay: request is nil")
@@ -51,109 +45,66 @@ func (m *Manager) NonStream(ctx context.Context, provider string, req *HTTPReque
 	if err != nil {
 		return nil, err
 	}
-	return consumeNonStreamChannel(ctx, respCh)
-}
-
-func consumeNonStreamChannel(ctx context.Context, respCh <-chan Message) (*HTTPResponse, error) {
 	var (
 		streamMode bool
 		streamResp *HTTPResponse
 		streamBody bytes.Buffer
 	)
-	buildStreamResp := func() *HTTPResponse {
-		if streamResp == nil {
-			streamResp = &HTTPResponse{Status: http.StatusOK, Headers: make(http.Header)}
-		} else if streamResp.Headers == nil {
-			streamResp.Headers = make(http.Header)
-		}
-		streamResp.Body = append(streamResp.Body[:0], streamBody.Bytes()...)
-		return streamResp
-	}
-	partialStreamResp := func() *HTTPResponse {
-		if !streamMode || streamBody.Len() == 0 {
-			return nil
-		}
-		return buildStreamResp()
-	}
-	consumeStreamMsg := func(msg Message) {
-		switch msg.Type {
-		case MessageTypeStreamStart:
-			streamMode = true
-			streamResp = decodeResponse(msg.Payload)
-			if streamResp.Headers == nil {
-				streamResp.Headers = make(http.Header)
-			}
-			streamBody.Reset()
-		case MessageTypeStreamChunk:
-			if !streamMode {
-				streamMode = true
-				streamResp = &HTTPResponse{Status: http.StatusOK, Headers: make(http.Header)}
-			}
-			if chunk := decodeChunk(msg.Payload); len(chunk) > 0 {
-				streamBody.Write(chunk)
-			}
-		case MessageTypeHTTPResp:
-			resp := decodeResponse(msg.Payload)
-			if len(resp.Body) > 0 && streamBody.Len() == 0 {
-				streamMode = true
-				streamResp = resp
-				streamBody.Reset()
-				streamBody.Write(resp.Body)
-			}
-		}
-	}
-	drainBuffered := func() {
-		for {
-			select {
-			case bufferedMsg, ok := <-respCh:
-				if !ok {
-					return
-				}
-				consumeStreamMsg(bufferedMsg)
-			default:
-				return
-			}
-		}
-	}
-	var ctxDone <-chan struct{}
-	if ctx != nil {
-		ctxDone = ctx.Done()
-	}
 	for {
 		select {
-		case <-ctxDone:
-			drainBuffered()
-			return partialStreamResp(), ctx.Err()
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		case msg, ok := <-respCh:
 			if !ok {
-				if ctx != nil && ctx.Err() != nil {
-					return partialStreamResp(), ctx.Err()
-				}
 				if streamMode {
-					return buildStreamResp(), nil
+					if streamResp == nil {
+						streamResp = &HTTPResponse{Status: http.StatusOK, Headers: make(http.Header)}
+					} else if streamResp.Headers == nil {
+						streamResp.Headers = make(http.Header)
+					}
+					streamResp.Body = append(streamResp.Body[:0], streamBody.Bytes()...)
+					return streamResp, nil
 				}
 				return nil, errors.New("wsrelay: connection closed during response")
 			}
 			switch msg.Type {
 			case MessageTypeHTTPResp:
 				resp := decodeResponse(msg.Payload)
-				if streamMode && streamBody.Len() > 0 {
-					if len(resp.Body) == 0 {
-						resp.Body = append(resp.Body[:0], streamBody.Bytes()...)
-					} else {
-						resp.StreamBody = append([]byte(nil), streamBody.Bytes()...)
-					}
+				if streamMode && streamBody.Len() > 0 && len(resp.Body) == 0 {
+					resp.Body = append(resp.Body[:0], streamBody.Bytes()...)
 				}
 				return resp, nil
 			case MessageTypeError:
-				return partialStreamResp(), decodeError(msg.Payload)
+				return nil, decodeError(msg.Payload)
 			case MessageTypeStreamStart, MessageTypeStreamChunk:
-				consumeStreamMsg(msg)
+				if msg.Type == MessageTypeStreamStart {
+					streamMode = true
+					streamResp = decodeResponse(msg.Payload)
+					if streamResp.Headers == nil {
+						streamResp.Headers = make(http.Header)
+					}
+					streamBody.Reset()
+					continue
+				}
+				if !streamMode {
+					streamMode = true
+					streamResp = &HTTPResponse{Status: http.StatusOK, Headers: make(http.Header)}
+				}
+				chunk := decodeChunk(msg.Payload)
+				if len(chunk) > 0 {
+					streamBody.Write(chunk)
+				}
 			case MessageTypeStreamEnd:
 				if !streamMode {
 					return &HTTPResponse{Status: http.StatusOK, Headers: make(http.Header)}, nil
 				}
-				return buildStreamResp(), nil
+				if streamResp == nil {
+					streamResp = &HTTPResponse{Status: http.StatusOK, Headers: make(http.Header)}
+				} else if streamResp.Headers == nil {
+					streamResp.Headers = make(http.Header)
+				}
+				streamResp.Body = append(streamResp.Body[:0], streamBody.Bytes()...)
+				return streamResp, nil
 			default:
 			}
 		}
@@ -170,75 +121,24 @@ func (m *Manager) Stream(ctx context.Context, provider string, req *HTTPRequest)
 	if err != nil {
 		return nil, err
 	}
-	out := make(chan StreamEvent, pendingChannelBuffer)
+	out := make(chan StreamEvent)
 	go func() {
 		defer close(out)
-		defer func() {
-			// Pop at most one buffered message on early exit so any deferred
-			// terminal error sender waiting on a full respCh unblocks promptly.
-			select {
-			case <-respCh:
-			default:
-			}
-		}()
-		var ctxDone <-chan struct{}
-		if ctx != nil {
-			ctxDone = ctx.Done()
-		}
 		send := func(ev StreamEvent) bool {
-			select {
-			case out <- ev:
+			if ctx == nil {
+				out <- ev
 				return true
-			default:
 			}
 			select {
-			case <-ctxDone:
+			case <-ctx.Done():
 				return false
 			case out <- ev:
 				return true
 			}
 		}
-		drainBuffered := func() {
-			for {
-				select {
-				case bufferedMsg, ok := <-respCh:
-					if !ok {
-						return
-					}
-					var ev StreamEvent
-					switch bufferedMsg.Type {
-					case MessageTypeStreamStart:
-						resp := decodeResponse(bufferedMsg.Payload)
-						ev = StreamEvent{Type: MessageTypeStreamStart, Status: resp.Status, Headers: resp.Headers}
-					case MessageTypeStreamChunk:
-						ev = StreamEvent{Type: MessageTypeStreamChunk, Payload: decodeChunk(bufferedMsg.Payload)}
-					case MessageTypeHTTPResp:
-						resp := decodeResponse(bufferedMsg.Payload)
-						ev = StreamEvent{Type: MessageTypeHTTPResp, Status: resp.Status, Headers: resp.Headers, Payload: resp.Body}
-					case MessageTypeError:
-						ev = StreamEvent{Type: MessageTypeError, Err: decodeError(bufferedMsg.Payload)}
-					case MessageTypeStreamEnd:
-						ev = StreamEvent{Type: MessageTypeStreamEnd}
-					default:
-						continue
-					}
-					select {
-					case out <- ev:
-					default:
-						return
-					}
-					if bufferedMsg.Type == MessageTypeHTTPResp || bufferedMsg.Type == MessageTypeError || bufferedMsg.Type == MessageTypeStreamEnd {
-						return
-					}
-				default:
-					return
-				}
-			}
-		}
 		for {
 			select {
-			case <-ctxDone:
-				drainBuffered()
+			case <-ctx.Done():
 				return
 			case msg, ok := <-respCh:
 				if !ok {

@@ -13,12 +13,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/MoeForge/moego/ojson"
-	antigravitygemini "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/antigravity/gemini"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
-	. "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/openai/chat-completions"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
+
+	"github.com/MoeForge/moego/ojson"
+	. "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/openai/chat-completions"
 )
 
 // convertCliResponseToOpenAIChatParams holds parameters for response conversion.
@@ -145,20 +145,16 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 	}
 
 	// Cache the finish reason - do NOT set it in output yet (will be set on final chunk)
-	if reason, ok := translatorcommon.AntigravityTerminalFinishReason(rawJSON); ok {
-		params.UpstreamFinishReason = strings.Clone(reason)
+	if finishReasonResult := ojson.GetBytesNoCopy(rawJSON, "response.candidates.0.finishReason"); finishReasonResult.Exists() {
+		params.UpstreamFinishReason = strings.Clone(strings.ToUpper(finishReasonResult.String()))
 	}
 
 	// Extract usage metadata (token counts). FilterSSEUsageMetadata renames
 	// non-terminal usage to cpaUsageMetadata, so retain the latest copy for [DONE]
 	// instead of treating an intermediate chunk as terminal.
 	usageResult := ojson.GetBytesNoCopy(rawJSON, "response.usageMetadata")
-	if !usageResult.IsObject() {
-		usageResult = ojson.GetBytesNoCopy(rawJSON, "response.usage_metadata")
-	}
-	hasUsage := usageResult.IsObject()
-	if !hasUsage {
-		if pendingUsage := ojson.GetBytesNoCopy(rawJSON, "response.cpaUsageMetadata"); pendingUsage.IsObject() {
+	if !usageResult.Exists() {
+		if pendingUsage := ojson.GetBytesNoCopy(rawJSON, "response.cpaUsageMetadata"); pendingUsage.Exists() {
 			params.PendingUsageMetadata = append(params.PendingUsageMetadata[:0], pendingUsage.Raw...)
 		}
 	}
@@ -177,7 +173,6 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 			}
 		}
 		imageCount := 0
-		unsupportedMedia := false
 		var textContent strings.Builder
 		var reasoningContent strings.Builder
 		hasTextContent := false
@@ -394,11 +389,16 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 				if partResult.Get("thought").Bool() {
 					continue
 				}
-				data := inlineDataResult.Get("data").Str
-				mimeType := antigravitygemini.AntigravityResponseMediaMIMEType(inlineDataResult)
-				if data == "" || mimeType == "" {
-					unsupportedMedia = true
+				data := inlineDataResult.Get("data").String()
+				if data == "" {
 					continue
+				}
+				mimeType := inlineDataResult.Get("mimeType").String()
+				if mimeType == "" {
+					mimeType = inlineDataResult.Get("mime_type").String()
+				}
+				if mimeType == "" {
+					mimeType = "image/png"
 				}
 				imageURL := fmt.Sprintf("data:%s;base64,%s", mimeType, data)
 				if imageCount == 0 {
@@ -419,14 +419,11 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 		if hasReasoningContent {
 			_ = templateDoc.Set("choices.0.delta.reasoning_content", reasoningContent.String())
 		}
-		if unsupportedMedia {
-			translatorcommon.SetInlineMediaWarning(templateDoc)
-		}
-		hasDeltaContent = hasTextContent || hasReasoningContent || hasToolCallsArray || imageCount > 0 || unsupportedMedia
-		hasNonEmptyDelta = textContent.Len() > 0 || reasoningContent.Len() > 0 || hasToolCallsArray || imageCount > 0 || unsupportedMedia
+		hasDeltaContent = hasTextContent || hasReasoningContent || hasToolCallsArray || imageCount > 0
+		hasNonEmptyDelta = textContent.Len() > 0 || reasoningContent.Len() > 0 || hasToolCallsArray || imageCount > 0
 	}
 
-	if !params.SawFinishReason && params.UpstreamFinishReason != "" && hasUsage && appendAntigravityOpenAIToolCallCloses(templateDoc, params) {
+	if !params.SawFinishReason && params.UpstreamFinishReason != "" && usageResult.Exists() && appendAntigravityOpenAIToolCallCloses(templateDoc, params) {
 		hasDeltaContent = true
 		hasNonEmptyDelta = true
 		params.ActiveToolCall = nil
@@ -438,7 +435,7 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 	// across chunks and keep streaming afterwards, and finalizing early would make
 	// strict clients drop the remaining content. When upstream never sends
 	// finishReason at all, the [DONE] branch synthesizes the terminal chunk.
-	isFinalChunk := !params.SawFinishReason && params.UpstreamFinishReason != "" && hasUsage
+	isFinalChunk := !params.SawFinishReason && params.UpstreamFinishReason != "" && usageResult.Exists()
 
 	if isFinalChunk {
 		finishReason, nativeFinishReason := resolveOpenAIFinishReason(params)
@@ -457,11 +454,11 @@ func ConvertAntigravityResponseToOpenAI(_ context.Context, _ string, originalReq
 		return [][]byte{}
 	}
 
-	if hasUsage {
+	if usageResult.Exists() {
 		setOpenAIUsageMetadataDoc(templateDoc, usageResult)
 	}
 
-	if !hasDeltaContent && !hasUsage {
+	if !hasDeltaContent && !usageResult.Exists() {
 		return [][]byte{}
 	}
 
@@ -477,7 +474,7 @@ func buildAntigravityOpenAITerminalChunkDoc(params *convertCliResponseToOpenAICh
 	if params.ResponseID != "" {
 		_ = terminalDoc.Set("id", params.ResponseID)
 	}
-	if usageResult.IsObject() {
+	if usageResult.Exists() {
 		setOpenAIUsageMetadataDoc(terminalDoc, usageResult)
 	}
 	_ = terminalDoc.Set("choices.0.finish_reason", finishReason)
@@ -676,25 +673,14 @@ func isAntigravityContentFilterFinishReason(reason string) bool {
 	}
 }
 
-func antigravityUsageField(usageResult ojson.Result, camel, snake string) ojson.Result {
-	if v := usageResult.Get(camel); v.Exists() && v.Type != ojson.Null {
-		return v
-	}
-	if v := usageResult.Get(snake); v.Exists() && v.Type != ojson.Null {
-		return v
-	}
-	return ojson.Result{}
-}
-
 func setOpenAIUsageMetadataDoc(templateDoc *ojson.Doc, usageResult ojson.Result) {
-	cachedTokenCount := antigravityUsageField(usageResult, "cachedContentTokenCount", "cached_content_token_count").Int()
-	candidatesTokenCount := antigravityUsageField(usageResult, "candidatesTokenCount", "candidates_token_count").Int()
-	thoughtsTokenCount := antigravityUsageField(usageResult, "thoughtsTokenCount", "thoughts_token_count").Int()
-	_ = templateDoc.Set("usage.completion_tokens", candidatesTokenCount+thoughtsTokenCount)
-	if totalTokenCountResult := antigravityUsageField(usageResult, "totalTokenCount", "total_token_count"); totalTokenCountResult.Exists() {
+	cachedTokenCount := usageResult.Get("cachedContentTokenCount").Int()
+	_ = templateDoc.Set("usage.completion_tokens", usageResult.Get("candidatesTokenCount").Int()+usageResult.Get("thoughtsTokenCount").Int())
+	if totalTokenCountResult := usageResult.Get("totalTokenCount"); totalTokenCountResult.Exists() {
 		_ = templateDoc.Set("usage.total_tokens", totalTokenCountResult.Int())
 	}
-	promptTokenCount := antigravityUsageField(usageResult, "promptTokenCount", "prompt_token_count").Int()
+	promptTokenCount := usageResult.Get("promptTokenCount").Int()
+	thoughtsTokenCount := usageResult.Get("thoughtsTokenCount").Int()
 	_ = templateDoc.Set("usage.prompt_tokens", promptTokenCount)
 	if thoughtsTokenCount > 0 {
 		_ = templateDoc.Set("usage.completion_tokens_details.reasoning_tokens", thoughtsTokenCount)
@@ -719,12 +705,12 @@ func setOpenAIUsageMetadataDoc(templateDoc *ojson.Doc, usageResult ojson.Result)
 //
 // Returns:
 //   - []byte: An OpenAI-compatible JSON response containing all message content and metadata
-func ConvertAntigravityResponseToOpenAINonStream(_ context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
+func ConvertAntigravityResponseToOpenAINonStream(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
 	responseResult := ojson.GetBytesNoCopy(rawJSON, "response")
 	if responseResult.Exists() {
 		responseJSON := restoreAntigravityOpenAIFunctionNames([]byte(responseResult.Raw), originalRequestRawJSON)
 		// Function names are already restored above; pass nil for originalRequestRawJSON to prevent double restoration.
-		return ConvertGeminiResponseToOpenAINonStreamWithMediaMIMEType(nil, requestRawJSON, responseJSON, antigravitygemini.AntigravityResponseMediaMIMEType)
+		return ConvertGeminiResponseToOpenAINonStream(ctx, modelName, nil, requestRawJSON, responseJSON, param)
 	}
 	return []byte{}
 }

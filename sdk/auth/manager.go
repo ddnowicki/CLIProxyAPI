@@ -80,32 +80,22 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 		return record, "", nil
 	}
 
-	if strings.EqualFold(record.Provider, "antigravity") {
-		return m.saveAntigravityLogin(ctx, cfg, record, loginProxyURL)
-	}
 	if cfg != nil {
-		if dirSetter, okDir := m.store.(interface{ SetBaseDir(string) }); okDir {
+		if dirSetter, ok := m.store.(interface{ SetBaseDir(string) }); ok {
 			dirSetter.SetBaseDir(cfg.AuthDir)
 		}
 		if strings.TrimSpace(cfg.AuthDir) != "" {
-			targetFile := coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.FileName))
+			targetFile := record.FileName
 			if targetFile == "" {
-				targetFile = coreauth.EnsureAuthJSONFileName(strings.TrimSpace(record.ID))
+				targetFile = record.ID
 			}
 			if targetFile != "" {
 				fullPath := filepath.Join(cfg.AuthDir, targetFile)
-				var canonicalMap map[string]any
 				if raw, errRead := os.ReadFile(fullPath); errRead == nil && len(raw) > 0 {
-					_ = json.Unmarshal(raw, &canonicalMap)
-				}
-				var legacyMap map[string]any
-				if legacyPath := coreauth.LegacyExtensionlessAuthPath(record, fullPath, cfg.AuthDir, ""); legacyPath != "" {
-					if legacyRaw, errLegacyRead := os.ReadFile(legacyPath); errLegacyRead == nil && len(legacyRaw) > 0 {
-						_ = json.Unmarshal(legacyRaw, &legacyMap)
+					var existingMap map[string]any
+					if errUnmarshal := json.Unmarshal(raw, &existingMap); errUnmarshal == nil && len(existingMap) > 0 {
+						coreauth.MergeExistingAuthMetadata(record, existingMap)
 					}
-				}
-				if existingMap := coreauth.OverlayAuthMetadataMaps(canonicalMap, legacyMap); len(existingMap) > 0 {
-					coreauth.MergeExistingAuthMetadata(record, existingMap)
 				}
 			}
 		}

@@ -32,8 +32,16 @@ func (p *convertAntigravityGeminiParams) observe(rawJSON []byte) {
 		p.SawResponse = translatorcommon.HasAntigravityResponsePayload(rawJSON)
 	}
 	if !p.SawFinishReason {
-		if _, ok := translatorcommon.AntigravityTerminalFinishReason(rawJSON); ok {
-			p.SawFinishReason = true
+		for _, path := range []string{"response.candidates", "candidates"} {
+			for _, candidate := range ojson.GetBytesNoCopy(rawJSON, path).Array() {
+				if candidate.Get("finishReason").String() != "" {
+					p.SawFinishReason = true
+					break
+				}
+			}
+			if p.SawFinishReason {
+				break
+			}
 		}
 	}
 	if p.ModelVersion == "" {
@@ -43,14 +51,9 @@ func (p *convertAntigravityGeminiParams) observe(rawJSON []byte) {
 		p.ResponseID = firstStringValue(rawJSON, "response.responseId", "responseId")
 	}
 	// Keep the latest usage snapshot. FilterSSEUsageMetadata renames non-terminal
-	// usage to cpaUsageMetadata, so both camelCase and snake_case spellings must be tracked.
-	for _, path := range []string{
-		"response.usageMetadata", "response.usage_metadata",
-		"response.cpaUsageMetadata", "response.cpa_usage_metadata",
-		"usageMetadata", "usage_metadata",
-		"cpaUsageMetadata", "cpa_usage_metadata",
-	} {
-		if usage := ojson.GetBytesNoCopy(rawJSON, path); usage.IsObject() {
+	// usage to cpaUsageMetadata, so both spellings must be tracked.
+	for _, path := range []string{"response.usageMetadata", "response.cpaUsageMetadata", "usageMetadata", "cpaUsageMetadata"} {
+		if usage := ojson.GetBytesNoCopy(rawJSON, path); usage.Exists() {
 			p.UsageMetadata = append(p.UsageMetadata[:0], usage.Raw...)
 			break
 		}
