@@ -1,0 +1,320 @@
+package auth
+
+import (
+	"context"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+)
+
+const (
+	weeklyBurnMaxSignalAge      = 12 * time.Hour
+	weeklyBurnMinHoursToReset   = 0.5
+	weeklyBurnMaxHoursToReset   = 168.0
+	weeklyBurnDefaultWindowHrs  = 168.0
+	weeklyBurnNearLimit5hRatio  = 0.85
+	weeklyBurnMinRemainingRatio = 0.01
+)
+
+// WeeklyBurnSelector selects the available credential with the highest weekly
+// quota burn urgency (remaining weekly allowance divided by time until weekly
+// reset), while avoiding credentials whose 5-hour window is near exhaustion.
+//
+// When combined with SessionAffinitySelector, established sessions keep their
+// prompt-cache binding until TTL or quota failover, while new sessions are
+// routed to the account most at risk of wasting weekly allowance before reset.
+type WeeklyBurnSelector struct {
+	nowFunc func() time.Time
+}
+
+type weeklyBurnScore struct {
+	tier            int     // 0 = healthy, 1 = 5h near limit, 2 = exhausted/rejected
+	burnRate        float64 // remainingWeekly / hoursToReset
+	remainingWeekly float64 // [0.0, 1.0]
+}
+
+// Pick selects the available credential with the highest weekly burn score.
+func (s *WeeklyBurnSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
+	_ = opts
+	now := time.Now()
+	if s != nil && s.nowFunc != nil {
+		now = s.nowFunc()
+	}
+	available, err := getSelectorAvailableAuths(ctx, auths, provider, model, now)
+	if err != nil {
+		return nil, err
+	}
+	available = preferCodexWebsocketAuths(ctx, provider, available)
+	if len(available) == 1 {
+		return available[0], nil
+	}
+
+	best := available[0]
+	bestScore := scoreAuthForWeeklyBurn(best, model, now)
+	for _, candidate := range available[1:] {
+		candidateScore := scoreAuthForWeeklyBurn(candidate, model, now)
+		if weeklyBurnScoreBetter(candidateScore, bestScore) {
+			best = candidate
+			bestScore = candidateScore
+		}
+	}
+	return best, nil
+}
+
+func weeklyBurnScoreBetter(a, b weeklyBurnScore) bool {
+	if a.tier != b.tier {
+		return a.tier < b.tier
+	}
+	const eps = 1e-9
+	if math.Abs(a.burnRate-b.burnRate) > eps {
+		return a.burnRate > b.burnRate
+	}
+	if math.Abs(a.remainingWeekly-b.remainingWeekly) > eps {
+		return a.remainingWeekly > b.remainingWeekly
+	}
+	return false
+}
+
+func scoreAuthForWeeklyBurn(auth *Auth, model string, now time.Time) weeklyBurnScore {
+	if auth == nil {
+		return weeklyBurnScore{tier: 2}
+	}
+	quota := bestQuotaSnapshotForWeeklyBurn(auth, model)
+	if len(quota.Signals) == 0 {
+		return weeklyBurnScore{
+			tier:            0,
+			burnRate:        1.0 / weeklyBurnDefaultWindowHrs,
+			remainingWeekly: 1.0,
+		}
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	switch provider {
+	case "claude":
+		return scoreClaudeWeeklyBurn(quota, now)
+	case "codex":
+		return scoreCodexWeeklyBurn(quota, now)
+	default:
+		// Try Claude headers first, then Codex headers if provider is custom/mixed.
+		if _, ok := quotaSignal(quota.Signals, "Anthropic-Ratelimit-Unified-7d-Utilization"); ok {
+			return scoreClaudeWeeklyBurn(quota, now)
+		}
+		if _, ok := quotaSignal(quota.Signals, "X-Codex-Secondary-Used-Percent"); ok {
+			return scoreCodexWeeklyBurn(quota, now)
+		}
+		return weeklyBurnScore{
+			tier:            0,
+			burnRate:        1.0 / weeklyBurnDefaultWindowHrs,
+			remainingWeekly: 1.0,
+		}
+	}
+}
+
+func bestQuotaSnapshotForWeeklyBurn(auth *Auth, model string) QuotaState {
+	best := auth.Quota
+	if model == "" || len(auth.ModelStates) == 0 {
+		return best
+	}
+	modelKey := canonicalModelLookupKey(model)
+	for stateModel, state := range auth.ModelStates {
+		if state == nil || modelStateLookupKey(auth, stateModel) != modelKey {
+			continue
+		}
+		if len(state.Quota.Signals) == 0 {
+			continue
+		}
+		if len(best.Signals) == 0 || state.Quota.ObservedAt.After(best.ObservedAt) {
+			best = state.Quota
+		}
+	}
+	return best
+}
+
+func scoreClaudeWeeklyBurn(quota QuotaState, now time.Time) weeklyBurnScore {
+	util7d, hasUtil7d := parseSignalFloat(quota.Signals, "Anthropic-Ratelimit-Unified-7d-Utilization")
+	reset7d, hasReset7d := parseSignalUnixTime(quota.Signals, "Anthropic-Ratelimit-Unified-7d-Reset")
+	status7d := strings.ToLower(signalString(quota.Signals, "Anthropic-Ratelimit-Unified-7d-Status"))
+	status5h := strings.ToLower(signalString(quota.Signals, "Anthropic-Ratelimit-Unified-5h-Status"))
+	util5h, hasUtil5h := parseSignalFloat(quota.Signals, "Anthropic-Ratelimit-Unified-5h-Utilization")
+	reset5h, hasReset5h := parseSignalUnixTime(quota.Signals, "Anthropic-Ratelimit-Unified-5h-Reset")
+
+	stale := isQuotaObservationStale(quota.ObservedAt, now)
+	weeklyExpired := hasReset7d && !reset7d.After(now)
+	shortExpired := hasReset5h && !reset5h.After(now)
+
+	remainingWeekly := 1.0
+	if hasUtil7d && !stale && !weeklyExpired {
+		remainingWeekly = clamp01(1.0 - util7d)
+	}
+
+	tier := 0
+	if !stale && !weeklyExpired {
+		if status7d == "rejected" || remainingWeekly <= weeklyBurnMinRemainingRatio {
+			tier = 2
+		}
+	}
+	if tier == 0 && !stale && !shortExpired {
+		if status5h == "rejected" {
+			tier = 2
+		} else if status5h == "allowed_warning" || (hasUtil5h && util5h >= weeklyBurnNearLimit5hRatio) {
+			tier = 1
+		}
+	}
+
+	hoursToReset := weeklyBurnDefaultWindowHrs
+	if !stale && hasReset7d && reset7d.After(now) {
+		hoursToReset = clampHours(reset7d.Sub(now).Hours())
+	}
+
+	burnRate := remainingWeekly / hoursToReset
+	if tier == 2 {
+		burnRate = 0
+	}
+	return weeklyBurnScore{
+		tier:            tier,
+		burnRate:        burnRate,
+		remainingWeekly: remainingWeekly,
+	}
+}
+
+func scoreCodexWeeklyBurn(quota QuotaState, now time.Time) weeklyBurnScore {
+	usedSecondaryPct, hasSecondary := parseSignalFloat(quota.Signals, "X-Codex-Secondary-Used-Percent")
+	resetSecondary, hasResetSecondary := parseCodexResetTime(
+		quota.Signals,
+		"X-Codex-Secondary-Reset-At",
+		"X-Codex-Secondary-Reset-After-Seconds",
+		quota.ObservedAt,
+	)
+	usedPrimaryPct, hasPrimary := parseSignalFloat(quota.Signals, "X-Codex-Primary-Used-Percent")
+	resetPrimary, hasResetPrimary := parseCodexResetTime(
+		quota.Signals,
+		"X-Codex-Primary-Reset-At",
+		"X-Codex-Primary-Reset-After-Seconds",
+		quota.ObservedAt,
+	)
+	limitReached := strings.EqualFold(signalString(quota.Signals, "X-Codex-Limit-Reached"), "true")
+	allowed := signalString(quota.Signals, "X-Codex-Allowed")
+
+	stale := isQuotaObservationStale(quota.ObservedAt, now)
+	weeklyExpired := hasResetSecondary && !resetSecondary.After(now)
+	shortExpired := hasResetPrimary && !resetPrimary.After(now)
+
+	remainingWeekly := 1.0
+	if hasSecondary && !stale && !weeklyExpired {
+		remainingWeekly = clamp01(1.0 - usedSecondaryPct/100.0)
+	}
+
+	tier := 0
+	if !stale && !weeklyExpired && remainingWeekly <= weeklyBurnMinRemainingRatio {
+		tier = 2
+	}
+	if tier == 0 && !stale && !shortExpired {
+		if limitReached || strings.EqualFold(allowed, "false") {
+			tier = 2
+		} else if hasPrimary && usedPrimaryPct/100.0 >= weeklyBurnNearLimit5hRatio {
+			tier = 1
+		}
+	}
+
+	hoursToReset := weeklyBurnDefaultWindowHrs
+	if !stale && hasResetSecondary && resetSecondary.After(now) {
+		hoursToReset = clampHours(resetSecondary.Sub(now).Hours())
+	}
+
+	burnRate := remainingWeekly / hoursToReset
+	if tier == 2 {
+		burnRate = 0
+	}
+	return weeklyBurnScore{
+		tier:            tier,
+		burnRate:        burnRate,
+		remainingWeekly: remainingWeekly,
+	}
+}
+
+func isQuotaObservationStale(observedAt, now time.Time) bool {
+	if observedAt.IsZero() {
+		return false
+	}
+	return now.Sub(observedAt) > weeklyBurnMaxSignalAge
+}
+
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func clampHours(h float64) float64 {
+	if h < weeklyBurnMinHoursToReset {
+		return weeklyBurnMinHoursToReset
+	}
+	if h > weeklyBurnMaxHoursToReset {
+		return weeklyBurnMaxHoursToReset
+	}
+	return h
+}
+
+func quotaSignal(signals map[string]string, name string) (string, bool) {
+	if len(signals) == 0 {
+		return "", false
+	}
+	if val, ok := signals[name]; ok {
+		return strings.TrimSpace(val), true
+	}
+	for k, v := range signals {
+		if strings.EqualFold(k, name) {
+			return strings.TrimSpace(v), true
+		}
+	}
+	return "", false
+}
+
+func signalString(signals map[string]string, name string) string {
+	val, _ := quotaSignal(signals, name)
+	return val
+}
+
+func parseSignalFloat(signals map[string]string, name string) (float64, bool) {
+	raw, ok := quotaSignal(signals, name)
+	if !ok || raw == "" {
+		return 0, false
+	}
+	raw = strings.TrimSuffix(raw, "%")
+	val, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
+		return 0, false
+	}
+	return val, true
+}
+
+func parseSignalUnixTime(signals map[string]string, name string) (time.Time, bool) {
+	raw, ok := quotaSignal(signals, name)
+	if !ok || raw == "" {
+		return time.Time{}, false
+	}
+	if sec, err := strconv.ParseInt(raw, 10, 64); err == nil && sec > 0 {
+		return time.Unix(sec, 0).UTC(), true
+	}
+	if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+		return parsed.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func parseCodexResetTime(signals map[string]string, atKey, afterKey string, observedAt time.Time) (time.Time, bool) {
+	if t, ok := parseSignalUnixTime(signals, atKey); ok {
+		return t, true
+	}
+	if afterSec, ok := parseSignalFloat(signals, afterKey); ok && afterSec >= 0 && !observedAt.IsZero() {
+		return observedAt.Add(time.Duration(afterSec * float64(time.Second))), true
+	}
+	return time.Time{}, false
+}
