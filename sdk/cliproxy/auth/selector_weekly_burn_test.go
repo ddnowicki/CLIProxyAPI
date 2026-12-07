@@ -210,6 +210,34 @@ func TestWeeklyBurnSelector_PassedWeeklyResetIsUnknown(t *testing.T) {
 	}
 }
 
+func TestWeeklyBurnSelector_UnobservedAccountIsProbedFirst(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	seat2 := weeklyBurnClaudeAuth("seat2", now.Add(-time.Minute), map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.56",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       unixIn(now, 110*time.Hour),
+	})
+	seat3 := weeklyBurnClaudeAuth("seat3", now.Add(-time.Minute), map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.38",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       unixIn(now, 98*time.Hour),
+	})
+	restarted := weeklyBurnClaudeAuth("restarted", time.Time{}, nil)
+	if got := weeklyBurnPick(t, now, "claude", seat2, seat3, restarted); got != "restarted" {
+		t.Fatalf("Pick() = %q, want the account without an observation", got)
+	}
+
+	restarted.Quota = QuotaState{ObservedAt: now, Signals: map[string]string{
+		"Anthropic-Ratelimit-Unified-7d-Utilization": "0.30",
+		"Anthropic-Ratelimit-Unified-7d-Reset":       unixIn(now, 30*time.Hour),
+	}}
+	if got := weeklyBurnPick(t, now, "claude", seat2, seat3, restarted); got != "restarted" {
+		t.Fatalf("Pick() = %q, want restarted once observed with the soonest reset", got)
+	}
+	restarted.Quota.Signals["Anthropic-Ratelimit-Unified-7d-Reset"] = unixIn(now, 160*time.Hour)
+	if got := weeklyBurnPick(t, now, "claude", seat2, seat3, restarted); got != "seat3" {
+		t.Fatalf("Pick() = %q, want seat3 once restarted is observed with a distant reset", got)
+	}
+}
+
 func TestWeeklyBurnSelector_TieKeepsFirstCandidate(t *testing.T) {
 	now := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
 	a := weeklyBurnClaudeAuth("auth-a", time.Time{}, nil)

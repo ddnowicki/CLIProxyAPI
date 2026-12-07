@@ -87,8 +87,9 @@ and the fork-only `weekly-burn` (aliases `weeklyburn`, `wb`).
 observations without changing cooldown or scheduling state. Only `weekly-burn`
 reads them: it ranks available credentials by remaining weekly allowance divided
 by hours until the weekly reset, puts credentials whose short window is at 85% or
-in warning behind healthy ones and exhausted ones last, and treats observations
-older than 12 hours or past their reset as unknown. Codex windows are classified
+in warning behind healthy ones and exhausted ones last, ranks a credential with no observation or one older than 12 hours first (one
+request refreshes it; signals live only in memory, so a restart clears them),
+and treats a weekly window past its reset as fresh. Codex windows are classified
 by `Window-Minutes` (six days or more is weekly). It always runs through the
 selector, never the scheduler fast path, and is not a plugin `DelegateBuiltin`.
 

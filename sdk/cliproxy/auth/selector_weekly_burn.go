@@ -85,12 +85,8 @@ func scoreAuthForWeeklyBurn(auth *Auth, now time.Time) weeklyBurnScore {
 		return weeklyBurnScore{tier: 2}
 	}
 	quota := auth.Quota
-	if len(quota.Signals) == 0 {
-		return weeklyBurnScore{
-			tier:            0,
-			burnRate:        1.0 / weeklyBurnDefaultWindowHrs,
-			remainingWeekly: 1.0,
-		}
+	if len(quota.Signals) == 0 || isQuotaObservationStale(quota.ObservedAt, now) {
+		return weeklyBurnUnobservedScore()
 	}
 
 	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
@@ -242,6 +238,12 @@ func scoreCodexWeeklyBurn(quota QuotaState, now time.Time) weeklyBurnScore {
 		burnRate:        burnRate,
 		remainingWeekly: remainingWeekly,
 	}
+}
+
+// weeklyBurnUnobservedScore ranks a credential without a current observation
+// first, so one request refreshes its signals instead of leaving it unused.
+func weeklyBurnUnobservedScore() weeklyBurnScore {
+	return weeklyBurnScore{tier: 0, burnRate: math.Inf(1), remainingWeekly: 1.0}
 }
 
 func isQuotaObservationStale(observedAt, now time.Time) bool {
