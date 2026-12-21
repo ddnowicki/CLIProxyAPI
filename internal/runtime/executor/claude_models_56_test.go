@@ -95,16 +95,21 @@ func TestClaude56ThinkingOnlyAdaptiveAcceptsBlockBinding(t *testing.T) {
 		for _, tc := range []struct {
 			name        string
 			thinking    string
+			wantType    string
 			wantBinding bool
 		}{
-			{name: "adaptive", thinking: `{"type":"adaptive"}`, wantBinding: true},
-			{name: "enabled", thinking: `{"type":"enabled","budget_tokens":2048}`, wantBinding: false},
-			{name: "disabled", thinking: `{"type":"disabled"}`, wantBinding: false},
-			{name: "between_tools", thinking: `{"type":"between_tools"}`, wantBinding: false},
+			{name: "adaptive", thinking: `{"type":"adaptive"}`, wantType: "adaptive", wantBinding: true},
+			// The catalog marks 5.6 as adaptive-only, so both modes are rewritten to adaptive before binding.
+			{name: "enabled", thinking: `{"type":"enabled","budget_tokens":2048}`, wantType: "adaptive", wantBinding: true},
+			{name: "disabled", thinking: `{"type":"disabled"}`, wantType: "adaptive", wantBinding: true},
+			{name: "between_tools", thinking: `{"type":"between_tools"}`, wantType: "between_tools", wantBinding: false},
 		} {
 			t.Run(model+"_"+tc.name, func(t *testing.T) {
 				payload := []byte(`{"model":"` + model + `","thinking":` + tc.thinking + `, "messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"earlier","signature":"` + preservedThinkingTestSignature + `"}]},{"role":"user","content":"continue"}]}`)
 				seenBody, _ := runClaudeExecutorCapture(t, nil, "", false, model, payload)
+				if gotType := ojson.GetBytes(seenBody, "thinking.type").String(); gotType != tc.wantType {
+					t.Fatalf("thinking.type = %q, want %q; body=%s", gotType, tc.wantType, seenBody)
+				}
 				hasBinding := ojson.GetBytes(seenBody, "thinking.block_binding").Exists()
 				if hasBinding != tc.wantBinding {
 					t.Fatalf("thinking.block_binding exists = %t, want %t; body=%s", hasBinding, tc.wantBinding, seenBody)
