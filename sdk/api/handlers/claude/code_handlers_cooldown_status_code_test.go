@@ -50,8 +50,8 @@ func TestClaudeCooldownStatusCode_WriteErrorAndCommittedStream(t *testing.T) {
 		if gotType := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.type").String(); gotType != "overloaded_error" {
 			t.Fatalf("error.type = %q, want overloaded_error; body=%s", gotType, rec.Body.String())
 		}
-		if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); !strings.Contains(gotMsg, "(retry after 2m0s)") {
-			t.Fatalf("error.message = %q, want (retry after 2m0s)", gotMsg)
+		if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); !strings.Contains(gotMsg, "(reset after 120s)") {
+			t.Fatalf("error.message = %q, want (reset after 120s)", gotMsg)
 		}
 	})
 
@@ -84,8 +84,8 @@ func TestClaudeCooldownStatusCode_WriteErrorAndCommittedStream(t *testing.T) {
 		if gotType := ojson.Get(event, "error.type").String(); gotType != "overloaded_error" {
 			t.Fatalf("SSE error.type = %q, want overloaded_error; event=%s", gotType, event)
 		}
-		if gotMsg := ojson.Get(event, "error.message").String(); !strings.Contains(gotMsg, "(retry after 1m30s)") {
-			t.Fatalf("SSE error.message = %q, want (retry after 1m30s)", gotMsg)
+		if gotMsg := ojson.Get(event, "error.message").String(); !strings.Contains(gotMsg, "(reset after 90s)") {
+			t.Fatalf("SSE error.message = %q, want (reset after 90s)", gotMsg)
 		}
 	})
 
@@ -198,8 +198,8 @@ func TestClaudeCooldownStatusCode_PoolExhaustionAndSubsequentCooldownRoute(t *te
 			if seconds, errParse := strconv.ParseInt(first.Header().Get("Retry-After"), 10, 64); errParse != nil || seconds <= 0 {
 				t.Fatalf("first request Retry-After = %q, want positive integer", first.Header().Get("Retry-After"))
 			}
-			if gotMsg := ojson.GetBytesNoCopy(first.Body.Bytes(), "error.message").String(); !strings.Contains(gotMsg, "(retry after ") {
-				t.Fatalf("first request error.message = %q, want retry-after suffix", gotMsg)
+			if gotMsg := ojson.GetBytesNoCopy(first.Body.Bytes(), "error.message").String(); !strings.Contains(gotMsg, "(reset after ") {
+				t.Fatalf("first request error.message = %q, want reset-after suffix", gotMsg)
 			}
 			if calls := upstreamCalls.Load(); calls != 1 {
 				t.Fatalf("upstream calls after first request = %d, want 1", calls)
@@ -355,8 +355,8 @@ func TestClaudeCooldownStatusCode_FastModeUnifiedQuotaExhaustion(t *testing.T) {
 				if errParse != nil || seconds <= 0 || seconds > 7210 {
 					t.Fatalf("Retry-After = %q, want trusted pool cooldown near 7200s (not raw 99999)", rec.Header().Get("Retry-After"))
 				}
-				if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); !strings.Contains(gotMsg, "Fast mode rate limit reached.") || !strings.Contains(gotMsg, "(retry after ") {
-					t.Fatalf("error.message = %q, want upstream message with retry-after suffix", gotMsg)
+				if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); !strings.Contains(gotMsg, "Fast mode rate limit reached.") || !strings.Contains(gotMsg, "(reset after ") {
+					t.Fatalf("error.message = %q, want upstream message with reset-after suffix", gotMsg)
 				}
 				if gotTrace := rec.Header().Get("X-Upstream-Trace"); gotTrace != "fast-trace-1" {
 					t.Fatalf("X-Upstream-Trace = %q, want fast-trace-1 preserved", gotTrace)
@@ -490,8 +490,8 @@ func TestClaudeCooldownStatusCode_HomeFirstExhaustion(t *testing.T) {
 				if got := rec.Header().Get("Retry-After"); got != tc.wantRetryAfter {
 					t.Fatalf("Retry-After = %q, want %q", got, tc.wantRetryAfter)
 				}
-				if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); !strings.Contains(gotMsg, "(retry after 5s)") {
-					t.Fatalf("error.message = %q, want (retry after 5s)", gotMsg)
+				if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); !strings.Contains(gotMsg, "(reset after 5s)") {
+					t.Fatalf("error.message = %q, want (reset after 5s)", gotMsg)
 				}
 			}
 		})
