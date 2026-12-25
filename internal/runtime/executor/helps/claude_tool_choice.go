@@ -6,11 +6,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
-<<<<<<< HEAD
-var claude55Model = regexp.MustCompile(`^claude-(opus|sonnet)-5-(5|6)(?:-(high|reasoning))?(?:-[0-9]{8})?(?:\[[^\[\]]+\])?$`)
-=======
 var claudeNoForcedToolUseModel = regexp.MustCompile(`^claude-(opus|sonnet)-5-(5|6)(?:-(high|reasoning))?(?:-[0-9]{8})?(?:\[[^\[\]]+\])?$`)
->>>>>>> 8dbe34fb595ef135f4b025807eb35d9c857e0dba
 
 // NormalizeClaudeToolChoice downgrades forced tool use on Claude 5.5 and 5.6 to auto.
 // Use the routed upstream model, not the payload model, and run before thinking

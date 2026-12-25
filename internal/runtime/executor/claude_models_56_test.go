@@ -1,11 +1,6 @@
 package executor
 
 import (
-<<<<<<< HEAD
-	"testing"
-
-	"github.com/MoeForge/moego/ojson"
-=======
 	"net/http"
 	"strings"
 	"testing"
@@ -13,7 +8,6 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
->>>>>>> 8dbe34fb595ef135f4b025807eb35d9c857e0dba
 )
 
 func TestClaude56ModelPredicates(t *testing.T) {
@@ -100,8 +94,6 @@ func TestClaude56CLIBetas(t *testing.T) {
 	}
 }
 
-<<<<<<< HEAD
-=======
 func claude56SignedThinkingDoc(t *testing.T, model, thinking string) *ojson.Doc {
 	t.Helper()
 	doc := ojson.NewDoc(preservedThinkingReplayPayload(model))
@@ -111,32 +103,11 @@ func claude56SignedThinkingDoc(t *testing.T, model, thinking string) *ojson.Doc 
 	return doc
 }
 
->>>>>>> 8dbe34fb595ef135f4b025807eb35d9c857e0dba
 func TestClaude56ThinkingOnlyAdaptiveAcceptsBlockBinding(t *testing.T) {
 	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
 		for _, tc := range []struct {
 			name        string
 			thinking    string
-<<<<<<< HEAD
-			wantType    string
-			wantBinding bool
-		}{
-			{name: "adaptive", thinking: `{"type":"adaptive"}`, wantType: "adaptive", wantBinding: true},
-			// The catalog marks 5.6 as adaptive-only, so both modes are rewritten to adaptive before binding.
-			{name: "enabled", thinking: `{"type":"enabled","budget_tokens":2048}`, wantType: "adaptive", wantBinding: true},
-			{name: "disabled", thinking: `{"type":"disabled"}`, wantType: "adaptive", wantBinding: true},
-			{name: "between_tools", thinking: `{"type":"between_tools"}`, wantType: "between_tools", wantBinding: false},
-		} {
-			t.Run(model+"_"+tc.name, func(t *testing.T) {
-				payload := []byte(`{"model":"` + model + `","thinking":` + tc.thinking + `, "messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"earlier","signature":"` + preservedThinkingTestSignature + `"}]},{"role":"user","content":"continue"}]}`)
-				seenBody, _ := runClaudeExecutorCapture(t, nil, "", false, model, payload)
-				if gotType := ojson.GetBytes(seenBody, "thinking.type").String(); gotType != tc.wantType {
-					t.Fatalf("thinking.type = %q, want %q; body=%s", gotType, tc.wantType, seenBody)
-				}
-				hasBinding := ojson.GetBytes(seenBody, "thinking.block_binding").Exists()
-				if hasBinding != tc.wantBinding {
-					t.Fatalf("thinking.block_binding exists = %t, want %t; body=%s", hasBinding, tc.wantBinding, seenBody)
-=======
 			wantBinding bool
 		}{
 			{name: "adaptive", thinking: `{"type":"adaptive"}`, wantBinding: true},
@@ -157,14 +128,11 @@ func TestClaude56ThinkingOnlyAdaptiveAcceptsBlockBinding(t *testing.T) {
 				}
 				if got := doc.Get("thinking.block_binding.prefix_mismatch_behavior").String(); got != "drop_block" {
 					t.Fatalf("thinking.block_binding.prefix_mismatch_behavior = %q, want drop_block", got)
->>>>>>> 8dbe34fb595ef135f4b025807eb35d9c857e0dba
 				}
 			})
 		}
 	}
 }
-<<<<<<< HEAD
-=======
 
 func TestClaude56ThinkingNormalizesBeforeBlockBinding(t *testing.T) {
 	reg := registry.GetGlobalRegistry()
@@ -247,4 +215,3 @@ func TestClaude56DefaultFingerprintBaselineMeets21354(t *testing.T) {
 		t.Fatalf("DetectClaudeCodeRequest(2.1.351) confirmed = false, want true to preserve 2.1.321+ compatibility")
 	}
 }
->>>>>>> 8dbe34fb595ef135f4b025807eb35d9c857e0dba

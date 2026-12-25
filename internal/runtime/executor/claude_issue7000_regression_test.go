@@ -104,12 +104,9 @@ func TestClaudeExecutor_Issue7000ModelAndChoiceBoundaries(t *testing.T) {
 		{name: "sonnet 5.6", route: "claude-sonnet-5-6", choice: forced, want: auto},
 		{name: "sonnet 5.6 bracket", route: "claude-sonnet-5-6[1m]", choice: forced, want: auto},
 		{name: "opus 5.6 high date bracket thinking suffix", route: "claude-opus-5-6-high-20261221[1m](high)", choice: forced, want: auto},
-<<<<<<< HEAD
-=======
 		{name: "prefixed dated 5.6 alias", route: "custom-alias", normalized: "anthropic/claude-sonnet-5-6-20261221[1m]", choice: forced, want: auto},
 		{name: "prefixed near match", route: "anthropic/claude-opus-5-60", choice: forced, want: forced},
 		{name: "prefixed custom variant", route: "anthropic/claude-sonnet-5-6-custom", choice: forced, want: forced},
->>>>>>> 8dbe34fb595ef135f4b025807eb35d9c857e0dba
 		{name: "near match opus 5.6", route: "claude-opus-5-60", choice: forced, want: forced},
 		{name: "old opus", route: "claude-opus-5", choice: forced, want: forced},
 		{name: "old sonnet", route: "claude-sonnet-4-6", choice: forced, want: forced},
